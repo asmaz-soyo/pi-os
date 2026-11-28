@@ -430,7 +430,10 @@ fn relink_without_hidden_builtins(src: &Path, out: &Path) {
     assert!(objects.len() > 1000, "musl objects: {}", objects.len());
 
     // 2. compiler-rt を 1 つのオブジェクトとして作る
-    let env = Command::new(&zig_path).arg("env").output().expect("zig env");
+    let env = Command::new(&zig_path)
+        .arg("env")
+        .output()
+        .expect("zig env");
     let env = String::from_utf8_lossy(&env.stdout).into_owned();
     let lib_dir = env
         .lines()
@@ -439,10 +442,16 @@ fn relink_without_hidden_builtins(src: &Path, out: &Path) {
         .expect("lib_dir in zig env");
     let crt = out.join("musl-compiler-rt.o");
     let mut cmd = zig(out);
-    cmd.args(["build-obj", "-target", "aarch64-linux-musl", "-fPIC", "-OReleaseSmall"])
-        .args(["--name", "compiler_rt"])
-        .arg(Path::new(lib_dir).join("compiler_rt.zig"))
-        .arg(format!("-femit-bin={}", crt.display()));
+    cmd.args([
+        "build-obj",
+        "-target",
+        "aarch64-linux-musl",
+        "-fPIC",
+        "-OReleaseSmall",
+    ])
+    .args(["--name", "compiler_rt"])
+    .arg(Path::new(lib_dir).join("compiler_rt.zig"))
+    .arg(format!("-femit-bin={}", crt.display()));
     run(cmd, "building compiler-rt for musl");
 
     // 3. musl が定義するシンボルを、compiler-rt の中ではローカルにする

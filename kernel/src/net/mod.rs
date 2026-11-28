@@ -31,6 +31,8 @@ pub const AF_INET: u32 = 2;
 /// ソケットの種類(`type` の下位ビット)
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
+/// つながりがあり、メッセージの区切りを保つ(AF_UNIX の socketpair)
+pub const SOCK_SEQPACKET: u32 = 5;
 /// 種類の番号の上限(これ以上は EINVAL)
 const SOCK_MAX: u32 = 11;
 /// `type` に OR できるフラグ

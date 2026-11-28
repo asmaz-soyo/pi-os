@@ -16,8 +16,13 @@
 //!
 //! connect は、相手の待ち行列につながった 1 組の片方を入れて、すぐ戻る(accept を待たない)。
 //! accept は待ち行列から 1 つ取り出す。
+//!
+//! SOCK_SEQPACKET(メッセージの区切りを保つ)は、今は socketpair だけ。向きごとにメッセージの
+//! 列(`Packets`)を持つ。名前でつなぐ(bind / connect)SEQPACKET はまだない
 
-use super::{Namespace, Pair, ProtocolFamily, SOCK_STREAM, Shutdown, Socket, split_type};
+use super::{
+    Namespace, Pair, ProtocolFamily, SOCK_SEQPACKET, SOCK_STREAM, Shutdown, Socket, split_type,
+};
 use crate::Errno;
 use crate::fs::pipe::{self, ReadEnd, WriteEnd};
 use crate::fs::vfs::{File, FileKind, Stat};
@@ -35,26 +40,30 @@ const PATH_MAX: usize = 108;
 pub struct Unix;
 
 impl Unix {
-    fn check(ty: u32, protocol: u32) -> Result<(), Errno> {
+    /// 種類を確かめて返す。`seqpacket` なら SOCK_SEQPACKET も受け付ける(socketpair だけ)
+    fn check(ty: u32, protocol: u32, seqpacket: bool) -> Result<u32, Errno> {
         let (kind, _) = split_type(ty)?;
         if protocol != 0 && protocol != super::AF_UNIX {
             return Err(Errno::EPROTONOSUPPORT);
         }
-        if kind != SOCK_STREAM {
+        if kind != SOCK_STREAM && !(seqpacket && kind == SOCK_SEQPACKET) {
             return Err(Errno::ESOCKTNOSUPPORT);
         }
-        Ok(())
+        Ok(kind)
     }
 }
 
 impl ProtocolFamily for Unix {
     fn socket(&self, ty: u32, protocol: u32) -> Result<Arc<dyn File>, Errno> {
-        Self::check(ty, protocol)?;
+        Self::check(ty, protocol, false)?;
         Ok(Arc::new(UnixSocket::new(State::Idle)))
     }
 
     fn socketpair(&self, ty: u32, protocol: u32) -> Result<Pair, Errno> {
-        Self::check(ty, protocol)?;
+        if Self::check(ty, protocol, true)? == SOCK_SEQPACKET {
+            let (a, b) = SeqPacket::pair();
+            return Ok((Arc::new(a), Arc::new(b)));
+        }
         let (a, b) = Stream::pair();
         Ok((
             Arc::new(UnixSocket::connected(a, Addr::Unnamed, Addr::Unnamed)),
@@ -176,19 +185,19 @@ impl Stream {
         }
     }
 
-    fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
         // 読み終わるまで待つことがあるので、ロックの外で読む
         let rx = self.rx.lock().clone();
         match rx {
-            Some(rx) => rx.read(0, buf),
+            Some(rx) => rx.read_with(0, buf, nonblock),
             None => Ok(0), // 読む側を閉じた
         }
     }
 
-    fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
         let tx = self.tx.lock().clone();
         match tx {
-            Some(tx) => tx.write(0, buf),
+            Some(tx) => tx.write_with(0, buf, nonblock),
             None => Err(Errno::EPIPE), // 書く側を閉じた
         }
     }
@@ -276,6 +285,14 @@ fn key_of(ns: &mut dyn Namespace, addr: &Addr, create: bool) -> Result<Key, Errn
 impl Socket for UnixSocket {
     fn sock_type(&self) -> u32 {
         SOCK_STREAM
+    }
+
+    fn send_to(&self, buf: &[u8], _to: Option<&[u8]>, nonblock: bool) -> Result<usize, Errno> {
+        self.write_with(0, buf, nonblock)
+    }
+
+    fn recv_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        Ok((self.read_with(0, buf, nonblock)?, Vec::new()))
     }
 
     fn options(&self) -> &super::Options {
@@ -421,13 +438,23 @@ impl File for UnixSocket {
         }
     }
 
-    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-        // つながっていないストリームを読むのは EINVAL(Linux と同じ)
-        self.stream().map_err(|_| Errno::EINVAL)?.read(buf)
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_with(offset, buf, false)
     }
 
-    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, Errno> {
-        self.stream()?.write(buf)
+    fn read_with(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        // つながっていないストリームを読むのは EINVAL(Linux と同じ)
+        self.stream()
+            .map_err(|_| Errno::EINVAL)?
+            .read(buf, nonblock)
+    }
+
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.write_with(offset, buf, false)
+    }
+
+    fn write_with(&self, _offset: u64, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        self.stream()?.write(buf, nonblock)
     }
 
     fn poll_readable(&self) -> bool {
@@ -436,6 +463,218 @@ impl File for UnixSocket {
             // 待ち受け中なら、accept できるものがあるか
             Err(_) => self.listener().is_some_and(|l| !l.queue.lock().is_empty()),
         }
+    }
+
+    fn as_socket(&self) -> Option<&dyn Socket> {
+        Some(self)
+    }
+}
+
+/// SEQPACKET の片方向:メッセージの列
+struct Packets {
+    state: SpinLock<PacketState>,
+    wq: WaitQueue,
+}
+
+struct PacketState {
+    msgs: VecDeque<Vec<u8>>,
+    /// 列に入っているバイト数(PACKET_CAPACITY まで)
+    bytes: usize,
+    /// 書く側・読む側が開いているか(閉じた・shutdown した)
+    writer: bool,
+    reader: bool,
+}
+
+/// 1 方向に溜められるバイト数。これより大きなメッセージは EMSGSIZE
+const PACKET_CAPACITY: usize = 64 * 1024;
+
+impl Packets {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: SpinLock::new(PacketState {
+                msgs: VecDeque::new(),
+                bytes: 0,
+                writer: true,
+                reader: true,
+            }),
+            wq: WaitQueue::new(),
+        })
+    }
+
+    /// 1 つ読む。入りきらない分は捨てる(Linux と同じ)。書く側が閉じて空なら 0
+    fn recv(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        let mut take = || {
+            let mut s = self.state.lock();
+            if let Some(m) = s.msgs.pop_front() {
+                s.bytes -= m.len();
+                let n = m.len().min(buf.len());
+                buf[..n].copy_from_slice(&m[..n]);
+                return Some(n);
+            }
+            (!s.writer).then_some(0)
+        };
+        let n = if nonblock {
+            take().ok_or(Errno::EAGAIN)?
+        } else {
+            wait_event_intr(&[&self.wq], take)?
+        };
+        self.wq.wake_all(); // 空きができた:書く側を起こす
+        Ok(n)
+    }
+
+    /// 1 つのメッセージとして送る。入る場所ができるまで待つ
+    fn send(&self, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        if buf.len() > PACKET_CAPACITY {
+            return Err(Errno::EMSGSIZE);
+        }
+        let put = || {
+            let mut s = self.state.lock();
+            if !s.reader {
+                return Some(Err(Errno::EPIPE));
+            }
+            if s.bytes + buf.len() > PACKET_CAPACITY {
+                return None;
+            }
+            s.bytes += buf.len();
+            s.msgs.push_back(buf.to_vec());
+            Some(Ok(buf.len()))
+        };
+        let r = if nonblock {
+            put().unwrap_or(Err(Errno::EAGAIN))
+        } else {
+            wait_event_intr(&[&self.wq], put)?
+        };
+        self.wq.wake_all(); // 読む側を起こす
+        r
+    }
+
+    fn close_writer(&self) {
+        self.state.lock().writer = false;
+        self.wq.wake_all();
+    }
+
+    fn close_reader(&self) {
+        let mut s = self.state.lock();
+        s.reader = false;
+        s.msgs.clear();
+        s.bytes = 0;
+        drop(s);
+        self.wq.wake_all();
+    }
+
+    fn readable(&self) -> bool {
+        let s = self.state.lock();
+        !s.msgs.is_empty() || !s.writer
+    }
+}
+
+/// SOCK_SEQPACKET の socketpair の片端
+pub struct SeqPacket {
+    rx: Arc<Packets>,
+    tx: Arc<Packets>,
+    options: super::Options,
+}
+
+impl SeqPacket {
+    fn pair() -> (Self, Self) {
+        let (ab, ba) = (Packets::new(), Packets::new());
+        let end = |rx: &Arc<Packets>, tx: &Arc<Packets>| Self {
+            rx: rx.clone(),
+            tx: tx.clone(),
+            options: super::Options::default(),
+        };
+        (end(&ba, &ab), end(&ab, &ba))
+    }
+}
+
+impl Drop for SeqPacket {
+    fn drop(&mut self) {
+        self.tx.close_writer(); // 相手は読むと 0(終わり)
+        self.rx.close_reader(); // 相手は書くと EPIPE
+    }
+}
+
+impl Socket for SeqPacket {
+    fn sock_type(&self) -> u32 {
+        SOCK_SEQPACKET
+    }
+
+    fn options(&self) -> &super::Options {
+        &self.options
+    }
+
+    fn send_to(&self, buf: &[u8], _to: Option<&[u8]>, nonblock: bool) -> Result<usize, Errno> {
+        self.tx.send(buf, nonblock)
+    }
+
+    fn recv_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        Ok((self.rx.recv(buf, nonblock)?, Vec::new()))
+    }
+
+    // socketpair でつながった 1 組:名前を付けたり、つなぎ直したりはしない
+    fn bind(&self, _ns: &mut dyn Namespace, _addr: &[u8]) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn listen(&self, _backlog: usize) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn accept(&self, _nonblock: bool) -> Result<(Arc<dyn File>, Vec<u8>), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn connect(&self, _ns: &mut dyn Namespace, _addr: &[u8], _nonblock: bool) -> Result<(), Errno> {
+        Err(Errno::EISCONN)
+    }
+
+    fn local_addr(&self) -> Vec<u8> {
+        Addr::Unnamed.to_bytes()
+    }
+
+    fn peer_addr(&self) -> Result<Vec<u8>, Errno> {
+        Ok(Addr::Unnamed.to_bytes())
+    }
+
+    fn shutdown(&self, how: Shutdown) -> Result<(), Errno> {
+        if how != Shutdown::Write {
+            self.rx.close_reader();
+        }
+        if how != Shutdown::Read {
+            self.tx.close_writer();
+        }
+        Ok(())
+    }
+}
+
+impl File for SeqPacket {
+    fn stat(&self) -> Stat {
+        Stat {
+            kind: FileKind::Socket,
+            mode: 0o777,
+            ino: 0x6_0001,
+            ..Default::default()
+        }
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_with(offset, buf, false)
+    }
+
+    fn read_with(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        self.rx.recv(buf, nonblock)
+    }
+
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.write_with(offset, buf, false)
+    }
+
+    fn write_with(&self, _offset: u64, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        self.tx.send(buf, nonblock)
+    }
+
+    fn poll_readable(&self) -> bool {
+        self.rx.readable()
     }
 
     fn as_socket(&self) -> Option<&dyn Socket> {
