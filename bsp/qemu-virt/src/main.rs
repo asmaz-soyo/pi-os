@@ -147,6 +147,14 @@ mod tests {
     }
 
     #[test_case]
+    fn uv_runs_from_the_disk() {
+        // uv(user/third_party/uv)は大きい(36MB)ので、ディスクにだけ入れる
+        let script = b"/usr/bin/uv --version | grep -q '^uv 0.13.10 '";
+        let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+        assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+    }
+
+    #[test_case]
     fn the_fat32_partition_of_the_disk_is_mounted_on_boot() {
         assert_eq!(boot::run_program("/bin/bootread", &[b"bootread"]), Ok(0));
     }

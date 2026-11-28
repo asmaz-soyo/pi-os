@@ -349,7 +349,7 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     const BOOT_MIB: usize = 34; // FAT32 にはクラスタが 65525 個以上いる(1 クラスタ 512 バイトで約 33MiB)
     const BOOT_SECTORS: usize = BOOT_MIB * 2048;
     const EXT2_START: usize = BOOT_START + BOOT_SECTORS;
-    const EXT2_SECTORS: usize = 64 * 2048; // 64MiB(ユーザーランドと CPython が入る大きさ)
+    const EXT2_SECTORS: usize = 128 * 2048; // 128MiB(ユーザーランド、CPython、uv が入る大きさ)
     let mut disk = vec![0u8; (EXT2_START + EXT2_SECTORS) * 512];
     let parts = [
         (0x0c, BOOT_START, BOOT_SECTORS),
@@ -388,6 +388,7 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     if cpython.exists() {
         copy_tree(&cpython, &stage)?;
     }
+    add_uv(&stage)?;
     copy_tree(&root().join("user/diskroot"), &stage)?;
     for (rel, content) in overlay {
         std::fs::write(stage.join(rel), content).map_err(|e| e.to_string())?;
@@ -413,6 +414,36 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     let fs = std::fs::read(&ext2).map_err(|e| e.to_string())?;
     disk[EXT2_START * 512..EXT2_START * 512 + fs.len()].copy_from_slice(&fs);
     std::fs::write(&full, disk).map_err(|e| e.to_string())
+}
+
+/// uv を `/usr/bin/uv` に置く。大きい(36MB)ので initramfs には入れず、ディスクにだけ入れる。
+/// リポジトリには公式のリリースの tar.gz だけを置き、ここで `.sha256` を確かめてから展開する
+fn add_uv(stage: &std::path::Path) -> Result<(), String> {
+    const ARCHIVE: &str = "uv-aarch64-unknown-linux-musl.tar.gz";
+    let dir = root().join("user/third_party/uv");
+    let checked = Command::new("sha256sum")
+        .args(["--quiet", "-c", &format!("{ARCHIVE}.sha256")])
+        .current_dir(&dir)
+        .status()
+        .map_err(|e| format!("sha256sum (coreutils) is needed: {e}"))?;
+    if !checked.success() {
+        return Err(format!("{ARCHIVE}: checksum mismatch"));
+    }
+    let bin = stage.join("usr/bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(dir.join(ARCHIVE))
+        .args(["--strip-components=1", "-C"])
+        .arg(&bin)
+        .arg("uv-aarch64-unknown-linux-musl/uv")
+        .status()
+        .map_err(|e| format!("tar is needed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("could not unpack {ARCHIVE}"))
+    }
 }
 
 /// ユーザーランドをビルドし、build.rs が作った initramfs.tar の場所を cargo に聞く

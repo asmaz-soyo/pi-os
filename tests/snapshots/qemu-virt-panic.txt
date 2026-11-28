@@ -1,5 +1,5 @@
 virtio-net: eth0, MAC 52:54:00:12:34:56
-virtio-blk: /dev/vda, 202752 sectors
+virtio-blk: /dev/vda, 333824 sectors
 Pi-OS booting on qemu-virt
 Hello from Pi-OS
 timer: 10 ticks at 100 Hz
