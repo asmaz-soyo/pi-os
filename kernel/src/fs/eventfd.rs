@@ -66,13 +66,17 @@ impl File for EventFd {
         }
     }
 
-    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_with(offset, buf, self.nonblock)
+    }
+
+    fn read_with(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
         if buf.len() < 8 {
             return Err(Errno::EINVAL);
         }
         let n = match self.try_take() {
             Some(n) => n,
-            None if self.nonblock => return Err(Errno::EAGAIN),
+            None if nonblock => return Err(Errno::EAGAIN),
             None => crate::wait::wait_event_intr(&[&self.wq], || self.try_take())?,
         };
         buf[..8].copy_from_slice(&n.to_le_bytes());
@@ -81,7 +85,11 @@ impl File for EventFd {
         Ok(8)
     }
 
-    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.write_with(offset, buf, self.nonblock)
+    }
+
+    fn write_with(&self, _offset: u64, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
         let raw: [u8; 8] = buf
             .get(..8)
             .and_then(|b| b.try_into().ok())
@@ -92,7 +100,7 @@ impl File for EventFd {
         }
         match self.try_add(n) {
             Some(()) => {}
-            None if self.nonblock => return Err(Errno::EAGAIN),
+            None if nonblock => return Err(Errno::EAGAIN),
             None => crate::wait::wait_event_intr(&[&self.wq], || self.try_add(n))?,
         }
         // 読む側(と poll / epoll)を起こす

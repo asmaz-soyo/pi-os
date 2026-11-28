@@ -410,7 +410,15 @@ fn read_into(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64,
     while done < count {
         let want = (count - done).min(CHUNK as u64) as usize;
         let offset = *f.offset.lock();
-        let n = f.file.read(offset, &mut chunk[..want])?;
+        let n = match f
+            .file
+            .read_with(offset, &mut chunk[..want], f.nonblocking())
+        {
+            Ok(n) => n,
+            // もう読めた分があれば、それを返す(待たないときの EAGAIN も)
+            Err(_) if done > 0 => break,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             break;
         }
@@ -438,7 +446,11 @@ fn write_from(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64
             *f.offset.lock() = f.file.stat().size;
         }
         let offset = *f.offset.lock();
-        let written = f.file.write(offset, &chunk[..n])?;
+        let written = match f.file.write_with(offset, &chunk[..n], f.nonblocking()) {
+            Ok(w) => w,
+            Err(_) if done > 0 => break,
+            Err(e) => return Err(e),
+        };
         *f.offset.lock() = offset + written as u64;
         done += written as u64;
         if written < n {
@@ -673,6 +685,24 @@ fn statx_bytes(st: &Stat, dev: u64) -> [u8; 256] {
 /// ioctl(fd, cmd, arg)。端末の設定(termios)と大きさの問い合わせ。
 pub fn ioctl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
     let f = p.fds.get(fd)?;
+    // どのファイルにも効くもの
+    const FIONBIO: u64 = 0x5421;
+    const FIONCLEX: u64 = 0x5450;
+    const FIOCLEX: u64 = 0x5451;
+    match cmd {
+        FIONBIO => {
+            // 引数は int へのポインタ。0 でなければ非ブロッキングに(fcntl の O_NONBLOCK と同じ)
+            let mut raw = [0u8; 4];
+            p.mem.copy_from_user(VirtAddr(arg), &mut raw)?;
+            f.set_nonblocking(i32::from_le_bytes(raw) != 0);
+            return Ok(0);
+        }
+        FIOCLEX | FIONCLEX => {
+            p.fds.set_cloexec(fd, cmd == FIOCLEX)?;
+            return Ok(0);
+        }
+        _ => {}
+    }
     if !f.file.is_tty() {
         return Err(Errno::ENOTTY);
     }
@@ -1010,9 +1040,9 @@ pub fn eventfd2(p: &mut Process, init: u64, flags: u64) -> Result<u64, Errno> {
         flags & EFD_SEMAPHORE != 0,
         flags & EFD_NONBLOCK != 0,
     );
-    let fd = p
-        .fds
-        .insert(OpenFile::new(Arc::new(file), crate::fs::vfs::O_RDWR))?;
+    // 待つかどうかは、開いたファイルの O_NONBLOCK で決まる(あとから fcntl で変えられる)
+    let status = crate::fs::vfs::O_RDWR | (flags & EFD_NONBLOCK) as u32;
+    let fd = p.fds.insert(OpenFile::new(Arc::new(file), status))?;
     if flags & O_CLOEXEC != 0 {
         p.fds.set_cloexec(fd as u64, true)?;
     }
@@ -1026,12 +1056,13 @@ pub fn pipe2(p: &mut Process, fds: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let (reader, writer) = crate::fs::pipe::new();
+    let nonblock = (flags & O_NONBLOCK) as u32;
     let r = p
         .fds
-        .insert(OpenFile::new(reader, crate::fs::vfs::O_RDONLY))?;
+        .insert(OpenFile::new(reader, crate::fs::vfs::O_RDONLY | nonblock))?;
     let w = match p
         .fds
-        .insert(OpenFile::new(writer, crate::fs::vfs::O_WRONLY))
+        .insert(OpenFile::new(writer, crate::fs::vfs::O_WRONLY | nonblock))
     {
         Ok(w) => w,
         Err(e) => {
@@ -1092,12 +1123,13 @@ pub fn fcntl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno>
             Ok(0)
         }
         F_GETFL => Ok(f.status_flags() as u64),
-        // 変えられるのは O_APPEND だけ(O_NONBLOCK などはまだ扱わない:受け付けるだけ)
+        // 変えられるのは O_APPEND と O_NONBLOCK(ほかの O_ASYNC などは受け付けるだけ)
         F_SETFL => {
             f.append.store(
                 arg as u32 & vfs::O_APPEND != 0,
                 core::sync::atomic::Ordering::Relaxed,
             );
+            f.set_nonblocking(arg as u32 & vfs::O_NONBLOCK != 0);
             Ok(0)
         }
         _ => Err(Errno::EINVAL),

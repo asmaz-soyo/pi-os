@@ -12,8 +12,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hal::addr::VirtAddr;
 
-/// O_NONBLOCK(SOCK_NONBLOCK と同じ値)
-const O_NONBLOCK: u32 = 0o4000;
 /// 受け付けるアドレスの長さの上限(struct sockaddr_storage)
 const ADDR_MAX: u64 = 128;
 
@@ -32,7 +30,7 @@ fn socket_of(p: &Process, fd: u64) -> Result<(Arc<OpenFile>, bool), Errno> {
     if f.file.as_socket().is_none() {
         return Err(Errno::ENOTSOCK);
     }
-    let nonblock = f.flags & O_NONBLOCK != 0;
+    let nonblock = f.nonblocking();
     Ok((f, nonblock))
 }
 

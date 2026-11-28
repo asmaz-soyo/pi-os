@@ -153,7 +153,17 @@ pub fn sysinfo(p: &mut Process, info: u64) -> Result<u64, Errno> {
 
 /// uname(buf):`struct utsname`(65 バイトの文字列 × 6)
 pub fn uname(p: &mut Process, buf: u64) -> Result<u64, Errno> {
-    let fields: [&[u8]; 6] = [b"Pi-OS", b"pi", b"0.1.0", b"#1 Pi-OS", b"aarch64", b""];
+    // sysname は Linux:Linux の ABI と互換なので、プログラム(Python の sysconfig、uv、Node.js など)が
+    // Linux として扱えるように(gVisor や WSL1 と同じ。ADR-0011)。release は互換にしている版の目安。
+    // Pi-OS であることは version と /proc/version に残す
+    let fields: [&[u8]; 6] = [
+        b"Linux",
+        b"pi",
+        b"6.1.0-pios",
+        b"#1 Pi-OS 0.1.0",
+        b"aarch64",
+        b"",
+    ];
     let mut b = [0u8; 65 * 6];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f);

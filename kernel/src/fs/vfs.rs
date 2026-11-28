@@ -174,6 +174,19 @@ pub trait File: Send + Sync {
         Err(Errno::EROFS)
     }
 
+    /// 読む。`nonblock`(開いたファイルの O_NONBLOCK)なら、待つ代わりに EAGAIN を返す。
+    /// 待つことのないファイル(普通のファイルなど)は `read` のまま
+    fn read_with(&self, offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        let _ = nonblock;
+        self.read(offset, buf)
+    }
+
+    /// 書く。`nonblock` なら、待つ代わりに書けた分だけ(1 バイトも書けなければ EAGAIN)
+    fn write_with(&self, offset: u64, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        let _ = nonblock;
+        self.write(offset, buf)
+    }
+
     /// シンボリックリンクなら、指す先のパス。リンクでなければ EINVAL
     fn readlink(&self) -> Result<String, Errno> {
         Err(Errno::EINVAL)
@@ -213,6 +226,8 @@ pub struct OpenFile {
     pub path: Option<String>,
     /// 追記(O_APPEND):書くときは毎回ファイルの終わりから。fcntl(F_SETFL)で変えられる
     pub append: core::sync::atomic::AtomicBool,
+    /// 非ブロッキング(O_NONBLOCK):待つ代わりに EAGAIN。fcntl(F_SETFL)と ioctl(FIONBIO)で変えられる
+    nonblock: core::sync::atomic::AtomicBool,
     /// flock で持っているロックのファイル(捨てられるときに外す)
     pub flock: SpinLock<Option<crate::fs::flock::Key>>,
 }
@@ -228,6 +243,8 @@ impl Drop for OpenFile {
 
 /// 追記で開く(書くときは毎回ファイルの終わりから)
 pub const O_APPEND: u32 = 0o2000;
+/// 待たない(読むものがない、書く場所がないときは EAGAIN)
+pub const O_NONBLOCK: u32 = 0o4000;
 
 impl OpenFile {
     pub fn new(file: Arc<dyn File>, flags: u32) -> Arc<Self> {
@@ -237,6 +254,7 @@ impl OpenFile {
             offset: SpinLock::new(0),
             path: None,
             append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
+            nonblock: core::sync::atomic::AtomicBool::new(flags & O_NONBLOCK != 0),
             flock: SpinLock::new(None),
         })
     }
@@ -248,6 +266,7 @@ impl OpenFile {
             offset: SpinLock::new(0),
             path: Some(path),
             append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
+            nonblock: core::sync::atomic::AtomicBool::new(flags & O_NONBLOCK != 0),
             flock: SpinLock::new(None),
         })
     }
@@ -255,7 +274,20 @@ impl OpenFile {
     /// 今の状態のフラグ(fcntl の F_GETFL)
     pub fn status_flags(&self) -> u32 {
         let append = self.append.load(core::sync::atomic::Ordering::Relaxed);
-        (self.flags & !O_APPEND) | if append { O_APPEND } else { 0 }
+        let nonblock = self.nonblocking();
+        (self.flags & !(O_APPEND | O_NONBLOCK))
+            | if append { O_APPEND } else { 0 }
+            | if nonblock { O_NONBLOCK } else { 0 }
+    }
+
+    /// 非ブロッキングか(O_NONBLOCK)
+    pub fn nonblocking(&self) -> bool {
+        self.nonblock.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_nonblocking(&self, on: bool) {
+        self.nonblock
+            .store(on, core::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn readable(&self) -> bool {

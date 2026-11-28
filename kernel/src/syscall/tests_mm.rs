@@ -280,7 +280,10 @@ fn getrandom_fills_the_buffer() {
 fn uname_names_the_system() {
     let (mut p, _) = process();
     assert_eq!(call(&mut p, nr::UNAME, [SCRATCH, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(&get(&mut p, SCRATCH, 6), b"Pi-OS\0");
+    // Linux の ABI と互換なので、Linux と名乗る(ADR-0011)。Pi-OS であることは version に
+    assert_eq!(&get(&mut p, SCRATCH, 6), b"Linux\0");
+    assert_eq!(&get(&mut p, SCRATCH + 65 * 2, 11), b"6.1.0-pios\0");
+    assert_eq!(&get(&mut p, SCRATCH + 65 * 3, 15), b"#1 Pi-OS 0.1.0\0");
     assert_eq!(&get(&mut p, SCRATCH + 65 * 4, 8), b"aarch64\0");
 }
 

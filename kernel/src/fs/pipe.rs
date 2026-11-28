@@ -17,6 +17,8 @@ use alloc::sync::Arc;
 
 /// バッファの大きさ(Linux と同じ 64KiB)
 const CAPACITY: usize = 64 * 1024;
+/// これ以下の大きさの書き込みは、ほかの書き込みと混ざらない(POSIX の PIPE_BUF)
+const PIPE_BUF: usize = 4096;
 
 #[derive(Default)]
 struct State {
@@ -122,12 +124,15 @@ impl File for ReadEnd {
         stat()
     }
 
-    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_with(offset, buf, false)
+    }
+
+    fn read_with(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
         if buf.is_empty() {
             return Ok(0);
         }
-        // まだ何もなければ、書かれる(か、書く側が全部閉じる)のを眠って待つ
-        let n = wait_event_intr(&[&self.0.wq], || {
+        let mut take = || {
             let mut s = self.0.state.lock();
             if !s.buf.is_empty() {
                 let n = buf.len().min(s.buf.len());
@@ -137,7 +142,14 @@ impl File for ReadEnd {
                 return Some(n);
             }
             (s.writers == 0).then_some(0)
-        });
+        };
+        let n = if nonblock {
+            // 待たない:何もなく、書く側がまだいれば EAGAIN
+            take().ok_or(Errno::EAGAIN)
+        } else {
+            // まだ何もなければ、書かれる(か、書く側が全部閉じる)のを眠って待つ
+            wait_event_intr(&[&self.0.wq], take)
+        };
         // 空きができた:いっぱいで待っている書く側を起こす
         self.0.wq.wake_all();
         n
@@ -161,7 +173,14 @@ impl File for WriteEnd {
         stat()
     }
 
-    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.write_with(offset, buf, false)
+    }
+
+    fn write_with(&self, _offset: u64, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        if nonblock {
+            return self.write_now(buf);
+        }
         let mut done = 0;
         // 書けるだけ書き、いっぱいなら読まれるのを眠って待つ
         let r = wait_event_intr(&[&self.0.wq], || {
@@ -192,9 +211,69 @@ impl File for WriteEnd {
     }
 }
 
+impl WriteEnd {
+    /// 待たずに書く(O_NONBLOCK)。PIPE_BUF(4096)以下は全部入るときだけ書く(ほかと混ざらない)。
+    /// それより大きければ入るだけ書く。1 バイトも書けなければ EAGAIN
+    fn write_now(&self, buf: &[u8]) -> Result<usize, Errno> {
+        let mut s = self.0.state.lock();
+        if s.readers == 0 {
+            return Err(Errno::EPIPE);
+        }
+        let room = CAPACITY - s.buf.len();
+        let n = if buf.len() <= PIPE_BUF && room < buf.len() {
+            0
+        } else {
+            room.min(buf.len())
+        };
+        if n == 0 && !buf.is_empty() {
+            return Err(Errno::EAGAIN);
+        }
+        s.buf.extend(&buf[..n]);
+        drop(s);
+        self.0.wq.wake_all(); // 読む側を起こす
+        Ok(n)
+    }
+}
+
 impl Drop for WriteEnd {
     fn drop(&mut self) {
         self.0.state.lock().writers -= 1;
         self.0.wq.wake_all(); // 読む側は終わり(0)を読む
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonblocking_ends_say_eagain_instead_of_waiting() {
+        let (r, w) = new();
+        let mut buf = [0u8; 8];
+        assert_eq!(r.read_with(0, &mut buf, true), Err(Errno::EAGAIN));
+        assert_eq!(w.write_with(0, b"hi", true), Ok(2));
+        assert_eq!(r.read_with(0, &mut buf, true), Ok(2));
+        // 書く側が全部閉じたら、待たずに終わり(0)
+        drop(w);
+        assert_eq!(r.read_with(0, &mut buf, true), Ok(0));
+    }
+
+    #[test]
+    fn small_nonblocking_writes_go_in_whole_or_not_at_all() {
+        let (_r, w) = new();
+        let fill = alloc::vec![0u8; CAPACITY - 100];
+        assert_eq!(w.write_with(0, &fill, true), Ok(CAPACITY - 100));
+        // PIPE_BUF 以下(200 バイト)は、全部入らなければ 1 バイトも書かない
+        assert_eq!(w.write_with(0, &[1u8; 200], true), Err(Errno::EAGAIN));
+        // それより大きければ、入るだけ書く
+        assert_eq!(w.write_with(0, &[1u8; PIPE_BUF + 1], true), Ok(100));
+        assert_eq!(w.write_with(0, b"x", true), Err(Errno::EAGAIN));
+    }
+
+    #[test]
+    fn a_nonblocking_write_without_readers_is_epipe() {
+        let (r, w) = new();
+        drop(r);
+        assert_eq!(w.write_with(0, b"x", true), Err(Errno::EPIPE));
     }
 }
