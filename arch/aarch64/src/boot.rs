@@ -66,6 +66,8 @@ _start:
     msr     elr_el2, x1
     eret
 .Lin_el1:
+    mov     x1, #2                  // CNTKCTL_EL1.EL0VCTEN:EL0 から仮想カウンタ(CNTVCT_EL0)と
+    msr     cntkctl_el1, x1         // CNTFRQ_EL0 を読める(Linux と同じ。物理カウンタとタイマは触れない)
 
     // .bss を 0 で埋める(初期値なしの static 変数が 0 であることを保証する)
     adrp    x1, __bss_start

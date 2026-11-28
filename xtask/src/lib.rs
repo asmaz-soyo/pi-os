@@ -601,6 +601,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("rlimit", &[]),
     ("flock", &[]),
     ("vfork", &[]),
+    ("cntvct", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["expr", "6", "*", "7"]),
