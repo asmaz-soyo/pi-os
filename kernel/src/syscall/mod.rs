@@ -129,6 +129,7 @@ pub mod nr {
     pub const PRLIMIT64: u64 = 261;
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
+    pub const STATX: u64 = 291;
 }
 
 /// ioctl:端末の大きさを問い合わせる
@@ -380,6 +381,7 @@ table! {
     nr::RENAMEAT2, "renameat2", 5
         => |p, a| result(fs::renameat2(p, a[0], a[1], a[2], a[3], a[4]));
     nr::GETRANDOM, "getrandom", 3 => |p, a| result(misc::getrandom(p, a[0], a[1]));
+    nr::STATX, "statx", 5 => |p, a| result(fs::statx(p, a[0], a[1], a[2], a[3], a[4]));
 }
 
 /// 番号から表の行を探す。
@@ -764,6 +766,87 @@ pub(crate) mod tests {
         assert_eq!(call(&mut p, nr::FSTAT, [1, SCRATCH, 0, 0, 0, 0]), 0);
         let mode = u32::from_le_bytes(get(&mut p, SCRATCH + 16, 4).try_into().unwrap());
         assert_eq!(mode & 0o170000, 0o020000, "S_IFCHR");
+    }
+
+    #[test]
+    fn statx_reports_the_basic_stats_and_which_ones_it_filled() {
+        let (mut p, _) = process();
+        put(&mut p, SCRATCH + 0x200, b"/etc/motd\0");
+        // statx(dirfd, path, flags, mask, buf)。STATX_BASIC_STATS = 0x7ff
+        let args = [AT_FDCWD, SCRATCH + 0x200, 0, 0x7ff, SCRATCH, 0];
+        assert_eq!(call(&mut p, nr::STATX, args), 0);
+        let b = get(&mut p, SCRATCH, 256);
+        let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        assert_eq!(u32_at(0), 0x7ff, "stx_mask");
+        assert_eq!(u32_at(4), 4096, "stx_blksize");
+        let mode = u16::from_le_bytes(b[28..30].try_into().unwrap());
+        assert_eq!(mode as u32 & 0o170000, 0o100000, "S_IFREG");
+        assert_eq!(u64_at(40), 18, "stx_size");
+        assert_eq!(u64_at(48), 1, "stx_blocks");
+        assert!(u32_at(16) >= 1, "stx_nlink");
+        // fstat と同じ inode と mtime
+        let fd = open(&mut p, b"/etc/motd", 0);
+        assert_eq!(
+            call(&mut p, nr::FSTAT, [fd, SCRATCH + 0x400, 0, 0, 0, 0]),
+            0
+        );
+        let st = get(&mut p, SCRATCH + 0x400, 128);
+        assert_eq!(&b[32..40], &st[8..16], "ino");
+        assert_eq!(&b[112..120], &st[88..96], "mtime の秒");
+        // AT_EMPTY_PATH で fd を
+        put(&mut p, SCRATCH + 0x300, b"\0");
+        let args = [fd, SCRATCH + 0x300, 0x1000, 0x7ff, SCRATCH + 0x600, 0];
+        assert_eq!(call(&mut p, nr::STATX, args), 0);
+        assert_eq!(get(&mut p, SCRATCH + 0x600 + 40, 8), 18u64.to_le_bytes());
+    }
+
+    #[test]
+    fn statx_checks_its_arguments_like_linux() {
+        let (mut p, _) = process();
+        let einval = Errno::EINVAL.as_syscall_return();
+        put(&mut p, SCRATCH + 0x200, b"/etc/motd\0");
+        // Rust の std の確かめ:NULL で EFAULT
+        assert_eq!(
+            call(&mut p, nr::STATX, [AT_FDCWD, 0, 0, 0, 0, 0]),
+            Errno::EFAULT.as_syscall_return()
+        );
+        let path = SCRATCH + 0x200;
+        // 知らないフラグ、予約の mask、同期の種類の両方
+        assert_eq!(
+            call(
+                &mut p,
+                nr::STATX,
+                [AT_FDCWD, path, 0x8000_0000, 0x7ff, SCRATCH, 0]
+            ),
+            einval
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                nr::STATX,
+                [AT_FDCWD, path, 0, 0x8000_0000, SCRATCH, 0]
+            ),
+            einval
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                nr::STATX,
+                [AT_FDCWD, path, 0x6000, 0x7ff, SCRATCH, 0]
+            ),
+            einval
+        );
+        // 空のパス(AT_EMPTY_PATH なし)
+        put(&mut p, SCRATCH + 0x300, b"\0");
+        assert_eq!(
+            call(
+                &mut p,
+                nr::STATX,
+                [AT_FDCWD, SCRATCH + 0x300, 0, 0x7ff, SCRATCH, 0]
+            ),
+            Errno::ENOENT.as_syscall_return()
+        );
     }
 
     #[test]

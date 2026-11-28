@@ -30,6 +30,10 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 fn path_arg(p: &mut Process, dirfd: u64, ptr: u64) -> Result<alloc::string::String, Errno> {
     let raw = p.mem.read_cstr(VirtAddr(ptr), PATH_MAX)?;
     let path = core::str::from_utf8(&raw).map_err(|_| Errno::EINVAL)?;
+    // 空のパスは、どこも指さない(Linux と同じ。fd そのものを指すには AT_EMPTY_PATH を使う)
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
     // dirfd は int:上位 32 ビットは見ない(int の -100 が 0x0000_0000_ffff_ff9c で届くことがある)
     if path.starts_with('/') || dirfd as i32 as i64 == AT_FDCWD {
         return Ok(vfs::normalize(&p.cwd, path));
@@ -443,6 +447,36 @@ pub fn fstat(p: &mut Process, fd: u64, buf: u64) -> Result<u64, Errno> {
     Ok(0)
 }
 
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+
+/// `dirfd` と `path` が指すファイルの (Stat, st_dev)。`fstatat` と `statx` が使う。
+/// AT_EMPTY_PATH で空のパスなら `dirfd` そのもの、AT_SYMLINK_NOFOLLOW なら最後のリンクを追わない
+fn stat_at(p: &mut Process, dirfd: u64, path: u64, flags: u64) -> Result<(Stat, u64), Errno> {
+    if flags & AT_EMPTY_PATH != 0
+        && p.mem
+            .read_cstr(VirtAddr(path), 1)
+            .is_ok_and(|s| s.is_empty())
+    {
+        let f = p.fds.get(dirfd)?;
+        // st_dev:開いたときのパスのファイルシステム(パイプなどパスのないものは 0)
+        let dev = f
+            .path
+            .as_ref()
+            .and_then(|path| p.vfs.device_of(path, true).ok())
+            .unwrap_or(0);
+        return Ok((f.file.stat(), dev));
+    }
+    let path = path_arg(p, dirfd, path)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let file = if follow {
+        p.vfs.lookup(&path)?
+    } else {
+        p.vfs.lookup_nofollow(&path)?
+    };
+    // st_dev:どのファイルシステムか(df や find -xdev が見分けに使う)
+    Ok((file.stat(), p.vfs.device_of(&path, follow)?))
+}
+
 /// newfstatat(dirfd, path, statbuf, flags)
 pub fn newfstatat(
     p: &mut Process,
@@ -451,26 +485,71 @@ pub fn newfstatat(
     buf: u64,
     flags: u64,
 ) -> Result<u64, Errno> {
-    if flags & AT_EMPTY_PATH != 0
-        && p.mem
-            .read_cstr(VirtAddr(path), 1)
-            .is_ok_and(|s| s.is_empty())
-    {
-        return fstat(p, dirfd, buf);
-    }
-    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-    let path = path_arg(p, dirfd, path)?;
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    let file = if follow {
-        p.vfs.lookup(&path)?
-    } else {
-        p.vfs.lookup_nofollow(&path)?
-    };
-    let mut b = stat_bytes(&file.stat());
-    // st_dev:どのファイルシステムか(df や find -xdev が見分けに使う)
-    b[0..8].copy_from_slice(&p.vfs.device_of(&path, follow)?.to_le_bytes());
+    let (st, dev) = stat_at(p, dirfd, path, flags)?;
+    let mut b = stat_bytes(&st);
+    b[0..8].copy_from_slice(&dev.to_le_bytes());
     p.mem.copy_to_user(VirtAddr(buf), &b)?;
     Ok(0)
+}
+
+/// statx の、いつも埋める項目(STATX_BASIC_STATS:種類、権限、リンク数、持ち主、時刻 3 つ、
+/// inode、大きさ、ブロック数)。作った時刻(STATX_BTIME)などは持っていないので返さない
+const STATX_BASIC_STATS: u32 = 0x7ff;
+/// 将来のために予約された mask のビット
+const STATX_RESERVED: u32 = 0x8000_0000;
+/// 同期の種類(AT_STATX_FORCE_SYNC と AT_STATX_DONT_SYNC)。両方は EINVAL
+const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+/// 自動マウントをしない(Pi-OS に自動マウントはないので、受け取るだけ)
+const AT_NO_AUTOMOUNT: u64 = 0x800;
+
+/// statx(dirfd, path, flags, mask, statxbuf)。`struct statx`(256 バイト)を書く。
+/// Pi-OS はいつも基本の項目を全部埋め、`stx_mask` でそれを知らせる(Linux も頼まれていない項目を
+/// 埋めてよい)
+pub fn statx(
+    p: &mut Process,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+    mask: u64,
+    buf: u64,
+) -> Result<u64, Errno> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE | AT_NO_AUTOMOUNT) != 0
+        || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+        || mask as u32 & STATX_RESERVED != 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    let (st, dev) = stat_at(p, dirfd, path, flags)?;
+    p.mem.copy_to_user(VirtAddr(buf), &statx_bytes(&st, dev))?;
+    Ok(0)
+}
+
+/// `struct statx` を作る
+fn statx_bytes(st: &Stat, dev: u64) -> [u8; 256] {
+    let mut b = [0u8; 256];
+    let old = stat_bytes(st);
+    let mut put = |at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, &STATX_BASIC_STATS.to_le_bytes()); // stx_mask
+    put(4, &old[56..60]); // stx_blksize
+    put(16, &old[20..24]); // stx_nlink
+    put(20, &old[24..32]); // stx_uid、stx_gid
+    put(28, &old[16..18]); // stx_mode(16 ビット)
+    put(32, &old[8..16]); // stx_ino
+    put(40, &old[48..56]); // stx_size
+    put(48, &old[64..72]); // stx_blocks
+    // 時刻(秒 8 バイト + ナノ秒 4 バイト + 4 バイトの空き):atime、(btime は 80)、ctime、mtime
+    for (at, t) in [(64, st.atime), (96, st.ctime), (112, st.mtime)] {
+        put(at, &t.sec.to_le_bytes());
+        put(at + 8, &t.nsec.to_le_bytes());
+    }
+    // st_dev を major と minor に分ける(Linux の new_encode_dev の逆)
+    let (major, minor) = (
+        ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
+        (dev & 0xff) | ((dev >> 12) & !0xff),
+    );
+    put(136, &(major as u32).to_le_bytes()); // stx_dev_major
+    put(140, &(minor as u32).to_le_bytes()); // stx_dev_minor
+    b
 }
 
 /// ioctl(fd, cmd, arg)。端末の設定(termios)と大きさの問い合わせ。

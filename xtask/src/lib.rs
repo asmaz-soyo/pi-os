@@ -603,6 +603,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("vfork", &[]),
     ("cntvct", &[]),
     ("segv_thread", &[]),
+    ("statx", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["expr", "6", "*", "7"]),
