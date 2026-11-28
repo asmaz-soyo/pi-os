@@ -431,3 +431,144 @@ fn each_mounted_filesystem_has_its_own_st_dev() {
     let dev = u64::from_le_bytes(get(&mut p, SCRATCH + 0x400, 8).try_into().unwrap());
     assert_eq!(dev, st_dev(&mut p, b"/tmp"));
 }
+
+/// openat2(dirfd, path, &open_how { flags, mode, resolve }, size)
+fn openat2(
+    p: &mut crate::process::Process,
+    dirfd: u64,
+    at: &[u8],
+    how: [u64; 3],
+    size: u64,
+) -> u64 {
+    let path = path(p, at);
+    let raw: std::vec::Vec<u8> = how.iter().flat_map(|w| w.to_le_bytes()).collect();
+    put(p, SCRATCH + 0x3400, &raw);
+    put(p, SCRATCH + 0x3400 + 24, &[0u8; 16]);
+    call(p, nr::OPENAT2, [dirfd, path, SCRATCH + 0x3400, size, 0, 0])
+}
+
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+const RESOLVE_CACHED: u64 = 0x20;
+
+#[test]
+fn openat2_without_rules_opens_like_openat() {
+    let (mut p, _) = process();
+    let fd = openat2(
+        &mut p,
+        AT_FDCWD,
+        b"/tmp/o2",
+        [O_CREAT | O_RDWR, 0o640, 0],
+        24,
+    );
+    assert!((fd as i64) >= 0, "{}", fd as i64);
+    put(&mut p, SCRATCH, b"hi");
+    assert_eq!(call(&mut p, nr::WRITE, [fd, SCRATCH, 2, 0, 0, 0]), 2);
+    let fd = openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0, 0], 24);
+    assert_eq!(call(&mut p, nr::READ, [fd, SCRATCH + 0x100, 8, 0, 0, 0]), 2);
+    assert_eq!(get(&mut p, SCRATCH + 0x100, 2), b"hi");
+    // 大きくなった構造体(先の版)も、増えた分が 0 なら受け取る
+    let fd = openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0, 0], 40);
+    assert!((fd as i64) >= 0);
+}
+
+#[test]
+fn openat2_checks_its_arguments_strictly() {
+    let (mut p, _) = process();
+    open(&mut p, b"/tmp/o2", O_CREAT | O_WRONLY);
+    let e = |e: Errno| e.as_syscall_return();
+    // 構造体が小さすぎる、増えた分が 0 でない
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0, 0], 16),
+        e(Errno::EINVAL)
+    );
+    put(&mut p, SCRATCH + 0x3400 + 24, &[1]);
+    let at = path(&mut p, b"/tmp/o2");
+    assert_eq!(
+        call(
+            &mut p,
+            nr::OPENAT2,
+            [AT_FDCWD, at, SCRATCH + 0x3400, 32, 0, 0]
+        ),
+        e(Errno::E2BIG)
+    );
+    // openat と違い、知らないフラグや、O_CREAT なしの mode は誤り
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o2", [1 << 26, 0, 0], 24),
+        e(Errno::EINVAL)
+    );
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0o644, 0], 24),
+        e(Errno::EINVAL)
+    );
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o2", [O_CREAT, 0o10644, 0], 24),
+        e(Errno::EINVAL)
+    );
+    // 知らない resolve、beneath と in_root の両方
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0, 0x40], 24),
+        e(Errno::EINVAL)
+    );
+    let both = RESOLVE_BENEATH | RESOLVE_IN_ROOT;
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0, both], 24),
+        e(Errno::EINVAL)
+    );
+    // RESOLVE_CACHED(キャッシュだけでたどる)では、作る・切り詰めるはできない(EAGAIN)
+    let cached = [O_CREAT | O_WRONLY, 0o644, RESOLVE_CACHED];
+    assert_eq!(
+        openat2(&mut p, AT_FDCWD, b"/tmp/o3", cached, 24),
+        e(Errno::EAGAIN)
+    );
+    assert!((openat2(&mut p, AT_FDCWD, b"/tmp/o2", [0, 0, RESOLVE_CACHED], 24) as i64) >= 0);
+}
+
+#[test]
+fn openat2_resolve_keeps_the_walk_inside_dirfd() {
+    let (mut p, _) = process();
+    let r = path(&mut p, b"/tmp/r");
+    call(&mut p, nr::MKDIRAT, [AT_FDCWD, r, 0o755, 0, 0, 0]);
+    open(&mut p, b"/tmp/r/f", O_CREAT | O_WRONLY);
+    let link = path(&mut p, b"/tmp/r/l");
+    put(&mut p, SCRATCH + 0x3900, b"f\0");
+    assert_eq!(
+        call(
+            &mut p,
+            nr::SYMLINKAT,
+            [SCRATCH + 0x3900, AT_FDCWD, link, 0, 0, 0]
+        ),
+        0
+    );
+    let dir = open(&mut p, b"/tmp/r", O_DIRECTORY);
+    let e = |e: Errno| e.as_syscall_return();
+    let ok = |r: u64| (r as i64) >= 0;
+    assert!(ok(openat2(&mut p, dir, b"f", [0, 0, RESOLVE_BENEATH], 24)));
+    assert_eq!(
+        openat2(&mut p, dir, b"../r/f", [0, 0, RESOLVE_BENEATH], 24),
+        e(Errno::EXDEV)
+    );
+    assert_eq!(
+        openat2(&mut p, dir, b"/etc/motd", [0, 0, RESOLVE_BENEATH], 24),
+        e(Errno::EXDEV)
+    );
+    // in_root:/f は dirfd の中の f
+    assert!(ok(openat2(&mut p, dir, b"/f", [0, 0, RESOLVE_IN_ROOT], 24)));
+    // リンクを通らない
+    assert!(ok(openat2(&mut p, dir, b"l", [0, 0, 0], 24)));
+    assert_eq!(
+        openat2(&mut p, dir, b"l", [0, 0, RESOLVE_NO_SYMLINKS], 24),
+        e(Errno::ELOOP)
+    );
+    // マウントをまたがない(/tmp の tmpfs から / へ)
+    assert_eq!(
+        openat2(&mut p, dir, b"/etc/motd", [0, 0, RESOLVE_NO_XDEV], 24),
+        e(Errno::EXDEV)
+    );
+    // 作るときも同じ規則で
+    let create = [O_CREAT | O_WRONLY, 0o600, RESOLVE_BENEATH];
+    assert!(ok(openat2(&mut p, dir, b"new", create, 24)));
+    assert!(ok(open(&mut p, b"/tmp/r/new", 0)));
+}

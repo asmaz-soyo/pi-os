@@ -323,6 +323,12 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn openat2_limits_how_a_path_is_walked() {
+            // マジックリンク(/proc/self/exe)、リンク、/tmp の外、マウントの境目
+            assert_eq!(boot::run_program("/bin/openat2", &[b"openat2"]), Ok(0));
+        }
+
+        #[test_case]
         fn proc_self_exe_is_the_running_program() {
             // ls は BusyBox のアプレット(/bin/ls → /bin/busybox)なので、ls が見る自分の
             // /proc/self/exe は /bin/busybox を指す(readlink のアプレットは入れていない)。

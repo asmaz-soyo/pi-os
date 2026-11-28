@@ -80,6 +80,11 @@ impl File for ProcLink {
         }
     }
 
+    /// /proc/<pid>/exe はマジックリンク(カーネルが指す先を決める)
+    fn is_magic_link(&self) -> bool {
+        true
+    }
+
     fn readlink(&self) -> Result<String, Errno> {
         Ok(self.target.clone())
     }

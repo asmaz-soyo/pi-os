@@ -130,6 +130,7 @@ pub mod nr {
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
     pub const STATX: u64 = 291;
+    pub const OPENAT2: u64 = 437;
 }
 
 /// ioctl:端末の大きさを問い合わせる
@@ -382,6 +383,7 @@ table! {
         => |p, a| result(fs::renameat2(p, a[0], a[1], a[2], a[3], a[4]));
     nr::GETRANDOM, "getrandom", 3 => |p, a| result(misc::getrandom(p, a[0], a[1]));
     nr::STATX, "statx", 5 => |p, a| result(fs::statx(p, a[0], a[1], a[2], a[3], a[4]));
+    nr::OPENAT2, "openat2", 4 => |p, a| result(fs::openat2(p, a[0], a[1], a[2], a[3]));
 }
 
 /// 番号から表の行を探す。

@@ -179,6 +179,12 @@ pub trait File: Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// マジックリンク(/proc/<pid>/exe のように、カーネルが指す先を決めるリンク)か。
+    /// openat2 の RESOLVE_NO_MAGICLINKS などで見分ける
+    fn is_magic_link(&self) -> bool {
+        false
+    }
+
     /// ソケットなら、ソケットの操作(bind、connect など)
     fn as_socket(&self) -> Option<&dyn crate::net::Socket> {
         None
@@ -523,6 +529,21 @@ fn next_device() -> u64 {
     NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// openat2 の `resolve`:パスのたどり方の制限(Linux の RESOLVE_*)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resolve {
+    /// RESOLVE_NO_XDEV:マウントをまたがない(EXDEV)
+    pub no_xdev: bool,
+    /// RESOLVE_NO_MAGICLINKS:マジックリンクを通らない(ELOOP)
+    pub no_magiclinks: bool,
+    /// RESOLVE_NO_SYMLINKS:どのリンクも通らない(ELOOP)
+    pub no_symlinks: bool,
+    /// RESOLVE_BENEATH:基準のディレクトリの外に出ない(EXDEV)
+    pub beneath: bool,
+    /// RESOLVE_IN_ROOT:基準のディレクトリを根(/)として扱う
+    pub in_root: bool,
+}
+
 pub struct Vfs {
     /// (マウント先, ファイルシステム, 番号(st_dev))
     mounts: Vec<(String, Arc<dyn FileSystem>, u64)>,
@@ -620,6 +641,25 @@ impl Vfs {
         Ok(self.walk(path, follow_last)?.0)
     }
 
+    /// openat2 の解決:ディレクトリ `dir`(絶対パス)から `path` をたどる。`rules` で、たどり方を
+    /// 制限する(リンクを通らない、`dir` の外に出ない、マウントをまたがない、など)
+    pub fn resolve_scoped(
+        &self,
+        dir: &str,
+        path: &str,
+        follow_last: bool,
+        rules: Resolve,
+    ) -> Result<String, Errno> {
+        // 基準のディレクトリは、リンクを含まない形にしてから比べる
+        let root = self.walk(dir, true)?.0;
+        Ok(self.walk_from(&root, path, follow_last, rules)?.0)
+    }
+
+    /// `path` のあるファイルシステム(マウント)を見分ける印
+    fn mount_of(&self, path: &str) -> Result<*const (), Errno> {
+        Ok(self.resolve(path)?.0 as *const dyn FileSystem as *const ())
+    }
+
     /// `resolve_path` の中身。たどり着いた実体も返す(最後の要素がなければ None)。
     /// たどっている途中のディレクトリの実体を覚えておき、次の要素はその中から探す
     /// (ファイルシステムが `lookup_child` で、ルートからたどり直さずに済む)
@@ -628,22 +668,67 @@ impl Vfs {
         path: &str,
         follow_last: bool,
     ) -> Result<(String, Option<Arc<dyn File>>), Errno> {
+        self.walk_from("/", path, follow_last, Resolve::default())
+    }
+
+    /// `walk` の中身。`root`(リンクを含まない絶対パス)から、相対の `path` をたどる。
+    /// 範囲を決めた解決(beneath、in_root)では、`root` がその範囲の根になる
+    fn walk_from(
+        &self,
+        root: &str,
+        path: &str,
+        follow_last: bool,
+        rules: Resolve,
+    ) -> Result<(String, Option<Arc<dyn File>>), Errno> {
         const MAX_LINKS: usize = 40;
+        let scoped = rules.beneath || rules.in_root;
+        let start_mount = if rules.no_xdev {
+            Some(self.mount_of(root)?)
+        } else {
+            None
+        };
+        // 絶対パス(とリンク):beneath では外に出るので EXDEV、in_root では root から
+        let jump = |cur: &mut String| -> Result<(), Errno> {
+            if rules.beneath {
+                return Err(Errno::EXDEV);
+            }
+            *cur = String::from(if rules.in_root { root } else { "/" });
+            Ok(())
+        };
         let mut todo: alloc::collections::VecDeque<String> = path
             .split('/')
             .filter(|c| !c.is_empty())
             .map(String::from)
             .collect();
-        let mut cur = String::from("/");
+        let mut cur = String::from(root);
+        if path.starts_with('/') {
+            jump(&mut cur)?;
+        }
         // cur の実体(None なら、必要になったときにマウントの表から探す)
         let mut cur_file: Option<Arc<dyn File>> = None;
         let mut links = 0;
+        // no_xdev:たどっている場所が、始めのマウントから出ていないか
+        let check_mount = |cur: &str| -> Result<(), Errno> {
+            match start_mount {
+                Some(m) if self.mount_of(cur)? != m => Err(Errno::EXDEV),
+                _ => Ok(()),
+            }
+        };
+        check_mount(&cur)?;
         while let Some(comp) = todo.pop_front() {
             match comp.as_str() {
                 "." => continue,
                 ".." => {
+                    // 範囲の根より上には行かない(beneath は誤り、in_root は根にとどまる)
+                    if scoped && cur == root {
+                        if rules.beneath {
+                            return Err(Errno::EXDEV);
+                        }
+                        continue;
+                    }
                     cur = normalize(&cur, "..");
                     cur_file = None;
+                    check_mount(&cur)?;
                     continue;
                 }
                 _ => {}
@@ -657,14 +742,24 @@ impl Vfs {
             match self.child(&cur, &mut cur_file, &comp, &next) {
                 Ok((f, FileKind::Symlink)) => {
                     links += 1;
-                    if links > MAX_LINKS {
+                    if links > MAX_LINKS || rules.no_symlinks {
                         return Err(Errno::ELOOP);
+                    }
+                    if f.is_magic_link() {
+                        if rules.no_magiclinks {
+                            return Err(Errno::ELOOP);
+                        }
+                        // 範囲を決めた解決では、範囲の外へ飛べてしまうので使えない(Linux と同じ)
+                        if scoped {
+                            return Err(Errno::EXDEV);
+                        }
                     }
                     let target = f.readlink()?;
                     // 絶対のリンクはルートから、相対のリンクはリンクのあるディレクトリから
                     if target.starts_with('/') {
-                        cur = String::from("/");
+                        jump(&mut cur)?;
                         cur_file = None;
+                        check_mount(&cur)?;
                     }
                     for c in target.split('/').filter(|c| !c.is_empty()).rev() {
                         todo.push_front(String::from(c));
@@ -676,6 +771,7 @@ impl Vfs {
                     }
                     cur = next;
                     cur_file = Some(f);
+                    check_mount(&cur)?;
                 }
                 Err(Errno::ENOENT) if last => return Ok((next, None)),
                 Err(e) => return Err(e),
@@ -961,6 +1057,163 @@ mod tests {
         tmp.create("/d/x", 0o644).unwrap();
         tmp.create("/a", 0o644).unwrap();
         Vfs::new(Arc::new(tmp))
+    }
+
+    /// /proc/self/exe のような「マジックリンク」(中身が文字列ではなく、カーネルが直接指す先を決める)
+    struct Magic;
+
+    impl File for Magic {
+        fn stat(&self) -> Stat {
+            Stat {
+                kind: FileKind::Symlink,
+                mode: 0o777,
+                size: 2,
+                ino: 9,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                atime: Timespec::default(),
+                mtime: Timespec::default(),
+                ctime: Timespec::default(),
+            }
+        }
+        fn readlink(&self) -> Result<String, Errno> {
+            Ok(String::from("/a"))
+        }
+        fn is_magic_link(&self) -> bool {
+            true
+        }
+    }
+
+    /// /proc の代わり:/exe がマジックリンク
+    struct MagicFs;
+
+    impl FileSystem for MagicFs {
+        fn lookup(&self, path: &str) -> Result<Arc<dyn File>, Errno> {
+            match path {
+                "/" => crate::fs::tmpfs::Tmpfs::new().lookup("/"),
+                "/exe" => Ok(Arc::new(Magic)),
+                _ => Err(Errno::ENOENT),
+            }
+        }
+    }
+
+    /// openat2 の resolve を試すための木:
+    /// /a、/d/x、/d/sub/、/d/rel → x、/d/up → ../a、/d/abs → /x、/d/link_to_d → /d、
+    /// /m(別の tmpfs)/f、/proc/exe(マジックリンク)
+    fn scoped_vfs() -> Vfs {
+        let mut vfs = tmp_vfs();
+        vfs.mkdir("/d/sub", 0o755).unwrap();
+        vfs.symlink("x", "/d/rel").unwrap();
+        vfs.symlink("../a", "/d/up").unwrap();
+        vfs.symlink("/x", "/d/abs").unwrap();
+        vfs.symlink("/d", "/d/link_to_d").unwrap();
+        vfs.mkdir("/m", 0o755).unwrap();
+        vfs.mkdir("/proc", 0o755).unwrap();
+        let other = crate::fs::tmpfs::Tmpfs::new();
+        other.create("/f", 0o644).unwrap();
+        vfs.mount("/m", Arc::new(other));
+        vfs.mount("/proc", Arc::new(MagicFs));
+        vfs
+    }
+
+    fn scoped(vfs: &Vfs, dir: &str, path: &str, rules: Resolve) -> Result<String, Errno> {
+        vfs.resolve_scoped(dir, path, true, rules)
+    }
+
+    #[test]
+    fn without_rules_scoped_resolution_is_the_usual_one() {
+        let vfs = scoped_vfs();
+        let none = Resolve::default();
+        assert_eq!(scoped(&vfs, "/d", "rel", none).as_deref(), Ok("/d/x"));
+        assert_eq!(scoped(&vfs, "/d", "up", none).as_deref(), Ok("/a"));
+        assert_eq!(scoped(&vfs, "/d", "/a", none).as_deref(), Ok("/a"));
+        assert_eq!(scoped(&vfs, "/d", "../m/f", none).as_deref(), Ok("/m/f"));
+        assert_eq!(scoped(&vfs, "/", "proc/exe", none).as_deref(), Ok("/a"));
+        // 最後がないもの(O_CREAT で作る)も、たどり着く先のパスを返す
+        assert_eq!(scoped(&vfs, "/d", "new", none).as_deref(), Ok("/d/new"));
+    }
+
+    #[test]
+    fn resolve_no_symlinks_refuses_every_link_on_the_way() {
+        let vfs = scoped_vfs();
+        let rules = Resolve {
+            no_symlinks: true,
+            ..Resolve::default()
+        };
+        assert_eq!(scoped(&vfs, "/d", "rel", rules), Err(Errno::ELOOP));
+        assert_eq!(scoped(&vfs, "/d", "link_to_d/x", rules), Err(Errno::ELOOP));
+        assert_eq!(scoped(&vfs, "/", "proc/exe", rules), Err(Errno::ELOOP));
+        assert_eq!(scoped(&vfs, "/d", "sub/../x", rules).as_deref(), Ok("/d/x"));
+        // 最後の要素を追わないなら(O_NOFOLLOW)、リンクそのものを指せる
+        assert_eq!(
+            vfs.resolve_scoped("/d", "rel", false, rules).as_deref(),
+            Ok("/d/rel")
+        );
+    }
+
+    #[test]
+    fn resolve_beneath_keeps_the_walk_inside_the_directory() {
+        let vfs = scoped_vfs();
+        let rules = Resolve {
+            beneath: true,
+            ..Resolve::default()
+        };
+        assert_eq!(scoped(&vfs, "/d", "x", rules).as_deref(), Ok("/d/x"));
+        assert_eq!(scoped(&vfs, "/d", "sub/../x", rules).as_deref(), Ok("/d/x"));
+        assert_eq!(scoped(&vfs, "/d", "rel", rules).as_deref(), Ok("/d/x"));
+        // 外に出るもの:絶対パス、.. で上へ、外を指すリンク、絶対パスのリンク
+        assert_eq!(scoped(&vfs, "/d", "/a", rules), Err(Errno::EXDEV));
+        assert_eq!(scoped(&vfs, "/d", "../a", rules), Err(Errno::EXDEV));
+        assert_eq!(scoped(&vfs, "/d", "up", rules), Err(Errno::EXDEV));
+        assert_eq!(scoped(&vfs, "/d", "abs", rules), Err(Errno::EXDEV));
+        // 基準のディレクトリへのリンクを通っていても、外に出なければよい
+        assert_eq!(
+            scoped(&vfs, "/d/link_to_d", "x", rules).as_deref(),
+            Ok("/d/x")
+        );
+        // マジックリンクは、範囲を決めた解決では使えない
+        assert_eq!(scoped(&vfs, "/proc", "exe", rules), Err(Errno::EXDEV));
+    }
+
+    #[test]
+    fn resolve_in_root_treats_the_directory_as_the_root() {
+        let vfs = scoped_vfs();
+        let rules = Resolve {
+            in_root: true,
+            ..Resolve::default()
+        };
+        assert_eq!(scoped(&vfs, "/d", "/x", rules).as_deref(), Ok("/d/x"));
+        assert_eq!(scoped(&vfs, "/d", "../../x", rules).as_deref(), Ok("/d/x"));
+        // 絶対パスのリンクも、この根から(/x → /d/x)
+        assert_eq!(scoped(&vfs, "/d", "abs", rules).as_deref(), Ok("/d/x"));
+        assert_eq!(scoped(&vfs, "/d", "up", rules).as_deref(), Ok("/d/a"));
+        assert_eq!(scoped(&vfs, "/proc", "exe", rules), Err(Errno::EXDEV));
+    }
+
+    #[test]
+    fn resolve_no_xdev_refuses_to_cross_a_mount() {
+        let vfs = scoped_vfs();
+        let rules = Resolve {
+            no_xdev: true,
+            ..Resolve::default()
+        };
+        assert_eq!(scoped(&vfs, "/", "m/f", rules), Err(Errno::EXDEV));
+        assert_eq!(scoped(&vfs, "/m", "f", rules).as_deref(), Ok("/m/f"));
+        assert_eq!(scoped(&vfs, "/m", "../a", rules), Err(Errno::EXDEV));
+        assert_eq!(scoped(&vfs, "/m", "/m/f", rules), Err(Errno::EXDEV));
+        assert_eq!(scoped(&vfs, "/d", "up", rules).as_deref(), Ok("/a"));
+    }
+
+    #[test]
+    fn resolve_no_magiclinks_refuses_proc_links_only() {
+        let vfs = scoped_vfs();
+        let rules = Resolve {
+            no_magiclinks: true,
+            ..Resolve::default()
+        };
+        assert_eq!(scoped(&vfs, "/", "proc/exe", rules), Err(Errno::ELOOP));
+        assert_eq!(scoped(&vfs, "/d", "up", rules).as_deref(), Ok("/a"));
     }
 
     #[test]

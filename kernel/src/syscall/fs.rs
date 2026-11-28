@@ -39,18 +39,36 @@ fn path_arg(p: &mut Process, dirfd: u64, ptr: u64) -> Result<alloc::string::Stri
         return Ok(vfs::normalize(&p.cwd, path));
     }
     // 相対パスは、ディレクトリの fd を開いたときのパスを基準にする
+    let base = dir_of(p, dirfd)?;
+    Ok(vfs::normalize(&base, path))
+}
+
+/// `dirfd` が指すディレクトリの絶対パス(AT_FDCWD なら今のディレクトリ)
+fn dir_of(p: &Process, dirfd: u64) -> Result<alloc::string::String, Errno> {
+    // dirfd は int:上位 32 ビットは見ない
+    if dirfd as i32 as i64 == AT_FDCWD {
+        return Ok(p.cwd.clone());
+    }
     let dir = p.fds.get(dirfd as u32 as u64)?;
     if dir.file.stat().kind != FileKind::Directory {
         return Err(Errno::ENOTDIR);
     }
-    let base = dir.path.clone().ok_or(Errno::ENOTDIR)?;
-    Ok(vfs::normalize(&base, path))
+    dir.path.clone().ok_or(Errno::ENOTDIR)
 }
 
 /// openat(dirfd, path, flags, mode)
 pub fn openat(p: &mut Process, dirfd: u64, path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
-    let flags = flags as u32;
     let path = path_arg(p, dirfd, path)?;
+    open_path(p, path, flags as u32, mode)
+}
+
+/// 開く(openat と openat2 の共通の部分)。`path` は絶対パス
+fn open_path(
+    p: &mut Process,
+    path: alloc::string::String,
+    flags: u32,
+    mode: u64,
+) -> Result<u64, Errno> {
     // O_NOFOLLOW:最後の要素がシンボリックリンクなら開かない(AArch64 の値。x86 は 0o400000)
     const O_NOFOLLOW: u32 = 0o100000;
     if flags & O_NOFOLLOW != 0
@@ -119,6 +137,106 @@ pub fn openat(p: &mut Process, dirfd: u64, path: u64, flags: u64, mode: u64) -> 
     };
     let fd = p.fds.insert(OpenFile::with_path(file, flags, path))?;
     Ok(fd as u64)
+}
+
+/// `struct open_how` の最初の版の大きさ(flags、mode、resolve の 3 つの u64)
+const OPEN_HOW_SIZE_VER0: u64 = 24;
+
+/// openat2 で使えるフラグ(AArch64 の値)。openat は知らないフラグを黙って捨てるが、openat2 は EINVAL
+const VALID_OPEN_FLAGS: u64 = 0o3 // O_ACCMODE
+    | 0o100 // O_CREAT
+    | 0o200 // O_EXCL
+    | 0o400 // O_NOCTTY
+    | 0o1000 // O_TRUNC
+    | 0o2000 // O_APPEND
+    | 0o4000 // O_NONBLOCK
+    | 0o10000 // O_DSYNC
+    | 0o20000 // FASYNC
+    | 0o40000 // O_DIRECTORY
+    | 0o100000 // O_NOFOLLOW
+    | 0o200000 // O_DIRECT
+    | 0o400000 // O_LARGEFILE
+    | 0o1000000 // O_NOATIME
+    | 0o2000000 // O_CLOEXEC
+    | 0o4000000 // __O_SYNC
+    | O_PATH
+    | O_TMPFILE_BIT;
+const O_PATH: u64 = 0o10000000;
+/// O_TMPFILE のうち、O_DIRECTORY を除いたビット
+const O_TMPFILE_BIT: u64 = 0o20000000;
+
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+/// キャッシュにあるものだけでたどる(Pi-OS のたどり方は、いつもこれで足りるとみなす)
+const RESOLVE_CACHED: u64 = 0x20;
+
+/// openat2(dirfd, path, how, size)。`how` は `struct open_how { flags, mode, resolve }`。
+/// openat と同じく開くが、引数を厳しく確かめ、`resolve` でパスのたどり方を制限できる
+pub fn openat2(p: &mut Process, dirfd: u64, path: u64, how: u64, size: u64) -> Result<u64, Errno> {
+    // 構造体は版ごとに後ろへ伸びる。知らない後ろの部分は 0 でなければならない(E2BIG)
+    if size < OPEN_HOW_SIZE_VER0 {
+        return Err(Errno::EINVAL);
+    }
+    if size > hal::addr::PAGE_SIZE {
+        return Err(Errno::E2BIG);
+    }
+    let mut raw = alloc::vec![0u8; size as usize];
+    p.mem.copy_from_user(VirtAddr(how), &mut raw)?;
+    if raw[OPEN_HOW_SIZE_VER0 as usize..].iter().any(|&b| b != 0) {
+        return Err(Errno::E2BIG);
+    }
+    let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    let (flags, mode, resolve) = (word(0), word(1), word(2));
+    if flags & !VALID_OPEN_FLAGS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // mode は作るときだけ。作らないのに mode を渡すのは誤り
+    let creates = flags & (O_CREAT as u64 | O_TMPFILE_BIT) != 0;
+    if (creates && mode & !0o7777 != 0) || (!creates && mode != 0) {
+        return Err(Errno::EINVAL);
+    }
+    // O_PATH と組めるのは O_DIRECTORY、O_NOFOLLOW、O_CLOEXEC だけ
+    if flags & O_PATH != 0 && flags & !(O_PATH | 0o40000 | 0o100000 | 0o2000000) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let known = RESOLVE_NO_XDEV
+        | RESOLVE_NO_MAGICLINKS
+        | RESOLVE_NO_SYMLINKS
+        | RESOLVE_BENEATH
+        | RESOLVE_IN_ROOT
+        | RESOLVE_CACHED;
+    if resolve & !known != 0
+        || resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) == RESOLVE_BENEATH | RESOLVE_IN_ROOT
+    {
+        return Err(Errno::EINVAL);
+    }
+    // キャッシュだけでは、作ったり切り詰めたりできない(Linux は EAGAIN で「普通にやり直して」と返す)
+    if resolve & RESOLVE_CACHED != 0
+        && flags & (O_CREAT as u64 | O_TRUNC as u64 | O_TMPFILE_BIT) != 0
+    {
+        return Err(Errno::EAGAIN);
+    }
+    let rules = vfs::Resolve {
+        no_xdev: resolve & RESOLVE_NO_XDEV != 0,
+        no_magiclinks: resolve & RESOLVE_NO_MAGICLINKS != 0,
+        no_symlinks: resolve & RESOLVE_NO_SYMLINKS != 0,
+        beneath: resolve & RESOLVE_BENEATH != 0,
+        in_root: resolve & RESOLVE_IN_ROOT != 0,
+    };
+    let raw_path = p.mem.read_cstr(VirtAddr(path), PATH_MAX)?;
+    let raw_path = core::str::from_utf8(&raw_path).map_err(|_| Errno::EINVAL)?;
+    if raw_path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let dir = dir_of(p, dirfd)?;
+    // 最後の要素は、O_NOFOLLOW のときと、O_CREAT | O_EXCL(リンクの先に作らない)のときは追わない
+    let excl = flags & (O_CREAT | O_EXCL) as u64 == (O_CREAT | O_EXCL) as u64;
+    let follow_last = flags & 0o100000 == 0 && !excl;
+    let resolved = p.vfs.resolve_scoped(&dir, raw_path, follow_last, rules)?;
+    open_path(p, resolved, flags as u32, mode)
 }
 
 const AT_REMOVEDIR: u64 = 0x200;
