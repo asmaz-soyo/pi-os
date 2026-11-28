@@ -384,7 +384,7 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     let tar = initramfs_tar()?;
     unpack_tar(&std::fs::read(&tar).map_err(|e| e.to_string())?, &stage)?;
     // CPython(大きいので initramfs には入れず、ディスクにだけ入れる)
-    let cpython = tar.parent().unwrap().join("cpython-root");
+    let cpython = tar.parent().unwrap().join("cpython-root-pie");
     if cpython.exists() {
         copy_tree(&cpython, &stage)?;
     }

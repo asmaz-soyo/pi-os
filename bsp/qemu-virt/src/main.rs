@@ -155,6 +155,16 @@ mod tests {
     }
 
     #[test_case]
+    fn uv_finds_the_python_on_the_disk() {
+        // uv は PATH の python3 を子として動かして問い合わせ、OS(uname)と libc(動的リンカ)を確かめる。
+        // ディスクの CPython は musl の動的リンク(uv が配る Python と同じ形)
+        let script = b"export HOME=/tmp/uv-find; mkdir -p $HOME
+            test \"$(/usr/bin/uv python find)\" = /usr/bin/python3";
+        let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+        assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+    }
+
+    #[test_case]
     fn the_fat32_partition_of_the_disk_is_mounted_on_boot() {
         assert_eq!(boot::run_program("/bin/bootread", &[b"bootread"]), Ok(0));
     }

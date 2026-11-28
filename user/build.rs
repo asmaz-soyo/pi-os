@@ -203,11 +203,12 @@ fn build_rust_program(root: &Path, name: &str, out: &Path) -> PathBuf {
     target_dir.join(TARGET).join("release").join(name)
 }
 
-/// CPython をビルドし、ディスクに入れる木 `out/cpython-root/` を作る(README を参照)。
+/// CPython をビルドし、ディスクに入れる木 `out/cpython-root-pie/` を作る(README を参照)。
 fn build_cpython(dir: &Path, out: &Path) -> PathBuf {
     const VERSION: &str = "Python-3.15.2";
     const LIB: &str = "python3.15";
-    let root = out.join("cpython-root");
+    // 静的リンクだったころの木と混ざらないように、名前を分ける
+    let root = out.join("cpython-root-pie");
     if root.join("usr/bin/python3").exists() {
         return root;
     }
@@ -255,8 +256,9 @@ fn build_cpython(dir: &Path, out: &Path) -> PathBuf {
         }
     }
 
-    // 2. aarch64-linux-musl の静的リンクの python
-    let cross = out.join("cpython-cross");
+    // 2. aarch64-linux-musl の python。musl の動的リンク(PT_INTERP は /lib/ld-musl-aarch64.so.1)。
+    // uv は Python の動的リンカを見て musl かどうかを見分ける(uv が配る Python も動的リンク)
+    let cross = out.join("cpython-cross-pie");
     if !cross.join("python").exists() {
         std::fs::create_dir_all(&cross).unwrap();
         let zig = zig_program();
@@ -268,7 +270,7 @@ fn build_cpython(dir: &Path, out: &Path) -> PathBuf {
             .env("CONFIG_SITE", dir.join("config.site"))
             // ホストのライブラリ(zstd など)を見つけて混ぜないように
             .env("PKG_CONFIG", "false")
-            // 拡張モジュールを全部本体に組み込む(静的リンクでは .so を読み込めない)
+            // 拡張モジュールは全部本体に組み込む(.so を別に入れずに済む)
             .env("MODULE_BUILDTYPE", "static")
             .args([
                 "--host=aarch64-linux-musl",
@@ -284,8 +286,12 @@ fn build_cpython(dir: &Path, out: &Path) -> PathBuf {
             .arg(format!("RANLIB={zig} ranlib"))
             .arg("READELF=readelf")
             // zig は __DATE__ を使うとエラーにする(再現できるビルドのため)
-            .arg("CFLAGS=-Wno-error=date-time -g0")
-            .arg("LDFLAGS=-static -s")
+            // PIE:libc の変数(environ、stdin など)も GOT を通して読むので、copy relocation を作らない。
+            // zig cc は本物の libc.so ではなく名前だけの libc.so とリンクするので、copy relocation の
+            // 別名(environ と __environ)がそろわず、libc が書いた environ が見えなくなる
+            .arg("CFLAGS=-Wno-error=date-time -g0 -fPIE")
+            // zig cc は musl では静的リンクが既定なので、-dynamic で動的リンクにする
+            .arg("LDFLAGS=-dynamic -pie -s")
             .stdout(std::process::Stdio::null());
         run(cmd, "configuring CPython for aarch64-linux-musl");
         let mut cmd = Command::new("make");
@@ -300,7 +306,7 @@ fn build_cpython(dir: &Path, out: &Path) -> PathBuf {
     }
 
     // 3. ディスクに入れる木
-    let stage = out.join("cpython-root.tmp");
+    let stage = out.join("cpython-root-pie.tmp");
     let _ = std::fs::remove_dir_all(&stage);
     let lib = stage.join("usr/lib").join(LIB);
     std::fs::create_dir_all(stage.join("usr/bin")).unwrap();
@@ -345,7 +351,13 @@ fn build_musl_ldso(dir: &Path, out: &Path) -> PathBuf {
     const VERSION: &str = "musl-1.2.6";
     let src = out.join(VERSION);
     let lib = src.join("lib/libc.so");
+    let relinked = out.join("musl-libc.so.relinked");
+    if lib.exists() && relinked.exists() {
+        return lib;
+    }
     if lib.exists() {
+        // 前のビルド(zig cc でリンクしたもの)が残っている:リンクだけやり直す
+        relink_without_hidden_builtins(&src, out);
         return lib;
     }
     if !src.join("configure").exists() {
@@ -385,7 +397,103 @@ fn build_musl_ldso(dir: &Path, out: &Path) -> PathBuf {
         .arg("lib/libc.so")
         .stdout(std::process::Stdio::null());
     run(cmd, "building musl libc.so");
+    relink_without_hidden_builtins(&src, out);
     lib
+}
+
+/// musl の libc.so をリンクし直し、memcpy・strlen・cos などを外に見せる。
+///
+/// zig cc はリンクのときに、いつも zig の compiler-rt を足す。compiler-rt は memcpy や cos なども
+/// 「弱い・隠れた(hidden)」シンボルとして持っている。ELF では、同じシンボルの定義が 1 つでも
+/// hidden なら全体が hidden になるので、musl の(強い)定義が選ばれても libc.so の外に見えない。
+/// そこで、zig cc がコンパイルした musl の .lo を、compiler-rt を足さない ld.lld で自分でリンクする。
+/// musl が libgcc から要る関数(aarch64 の long double の計算など)は compiler-rt からもらうが、
+/// musl が自分で定義するシンボルは、compiler-rt の中ではローカルにしておく
+fn relink_without_hidden_builtins(src: &Path, out: &Path) {
+    let lib = src.join("lib/libc.so");
+    // 1. リンクに使う .lo の一覧(make に、リンクのコマンドを表示だけさせる)
+    std::fs::remove_file(&lib).unwrap();
+    let zig_path = zig_program();
+    let listed = Command::new("make")
+        .current_dir(src)
+        .env_remove("DEBUG")
+        .env("ZIG_LOCAL_CACHE_DIR", out.join("zig-cache"))
+        .env("ZIG_GLOBAL_CACHE_DIR", out.join("zig-global-cache"))
+        .args(["-n", "lib/libc.so"])
+        .output()
+        .expect("make -n lib/libc.so");
+    let objects: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .split_whitespace()
+        .filter(|w| w.ends_with(".lo"))
+        .map(String::from)
+        .collect();
+    assert!(objects.len() > 1000, "musl objects: {}", objects.len());
+
+    // 2. compiler-rt を 1 つのオブジェクトとして作る
+    let env = Command::new(&zig_path).arg("env").output().expect("zig env");
+    let env = String::from_utf8_lossy(&env.stdout).into_owned();
+    let lib_dir = env
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(".lib_dir = \""))
+        .and_then(|l| l.strip_suffix("\","))
+        .expect("lib_dir in zig env");
+    let crt = out.join("musl-compiler-rt.o");
+    let mut cmd = zig(out);
+    cmd.args(["build-obj", "-target", "aarch64-linux-musl", "-fPIC", "-OReleaseSmall"])
+        .args(["--name", "compiler_rt"])
+        .arg(Path::new(lib_dir).join("compiler_rt.zig"))
+        .arg(format!("-femit-bin={}", crt.display()));
+    run(cmd, "building compiler-rt for musl");
+
+    // 3. musl が定義するシンボルを、compiler-rt の中ではローカルにする
+    let nm = Command::new(llvm_tool("llvm-nm"))
+        .current_dir(src)
+        .args(["--defined-only", "--extern-only", "--format=just-symbols"])
+        .args(&objects)
+        .output()
+        .expect("llvm-nm (rustup component llvm-tools)");
+    let names = out.join("musl-defined-symbols.txt");
+    std::fs::write(&names, &nm.stdout).unwrap();
+    let local = out.join("musl-compiler-rt-local.o");
+    let mut cmd = Command::new(llvm_tool("llvm-objcopy"));
+    cmd.arg(format!("--localize-symbols={}", names.display()))
+        .arg(&crt)
+        .arg(&local);
+    run(cmd, "localizing musl's symbols in compiler-rt");
+
+    // 4. musl の Makefile と同じ指定で、ld.lld でリンクする
+    let mut cmd = Command::new(&zig_path);
+    cmd.current_dir(src)
+        .arg("ld.lld")
+        .args(["-shared", "-e", "_dlstart", "-s", "--no-undefined"])
+        .args(["--sort-section=alignment", "--sort-common", "--gc-sections"])
+        .arg("--hash-style=both")
+        // 外から差し替えられるのは dynamic.list の名前(environ、stdin、malloc など)だけ。
+        // ほかは libc の中で結びつける(動的リンカが、自分の準備の前に PLT を通らないように)。
+        // musl の configure は zig cc でこの指定を試して失敗し、黙って外していた
+        .arg("--dynamic-list=dynamic.list")
+        .arg("-o")
+        .arg("lib/libc.so")
+        .args(&objects)
+        .arg(&local);
+    run(cmd, "linking musl libc.so");
+    std::fs::write(out.join("musl-libc.so.relinked"), "").unwrap();
+}
+
+/// rustup の llvm-tools コンポーネントの道具(`<sysroot>/lib/rustlib/<host>/bin/<name>`)
+fn llvm_tool(name: &str) -> PathBuf {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let sysroot = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("rustc --print sysroot");
+    let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+    let host = std::env::var("HOST").expect("cargo sets HOST for build scripts");
+    Path::new(sysroot.trim())
+        .join("lib/rustlib")
+        .join(host)
+        .join("bin")
+        .join(name)
 }
 
 /// MicroPython の unix ポートをビルドする(ffi、btree、ssl、frozen モジュールはなし:サブモジュールが要るため)。
