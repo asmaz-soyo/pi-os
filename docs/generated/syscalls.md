@@ -14,6 +14,7 @@
 | 24 | `dup3` | 3 |
 | 25 | `fcntl` | 3 |
 | 29 | `ioctl` | 3 |
+| 32 | `flock` | 2 |
 | 33 | `mknodat` | 4 |
 | 34 | `mkdirat` | 3 |
 | 35 | `unlinkat` | 3 |
@@ -115,4 +116,4 @@
 | 276 | `renameat2` | 5 |
 | 278 | `getrandom` | 3 |
 
-合計 109 個
+合計 110 個

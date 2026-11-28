@@ -207,6 +207,17 @@ pub struct OpenFile {
     pub path: Option<String>,
     /// 追記(O_APPEND):書くときは毎回ファイルの終わりから。fcntl(F_SETFL)で変えられる
     pub append: core::sync::atomic::AtomicBool,
+    /// flock で持っているロックのファイル(捨てられるときに外す)
+    pub flock: SpinLock<Option<crate::fs::flock::Key>>,
+}
+
+/// 最後の fd が閉じられて開いたファイルが捨てられるとき、flock のロックを外す
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Some(key) = self.flock.get_mut().take() {
+            crate::fs::flock::unlock(key, self as *const Self as usize);
+        }
+    }
 }
 
 /// 追記で開く(書くときは毎回ファイルの終わりから)
@@ -220,6 +231,7 @@ impl OpenFile {
             offset: SpinLock::new(0),
             path: None,
             append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
+            flock: SpinLock::new(None),
         })
     }
 
@@ -230,6 +242,7 @@ impl OpenFile {
             offset: SpinLock::new(0),
             path: Some(path),
             append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
+            flock: SpinLock::new(None),
         })
     }
 

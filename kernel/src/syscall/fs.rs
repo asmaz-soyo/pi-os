@@ -770,6 +770,36 @@ pub fn chdir(p: &mut Process, path: u64) -> Result<u64, Errno> {
 
 const O_CLOEXEC: u64 = 0o2000000;
 
+/// flock(fd, operation):開いたファイルにロックを付ける・外す(LOCK_SH、LOCK_EX、LOCK_UN、LOCK_NB)
+pub fn flock(p: &mut Process, fd: u64, op: u64) -> Result<u64, Errno> {
+    const LOCK_SH: u64 = 1;
+    const LOCK_EX: u64 = 2;
+    const LOCK_NB: u64 = 4;
+    const LOCK_UN: u64 = 8;
+    let f = p.fds.get(fd)?;
+    let owner = Arc::as_ptr(&f) as usize;
+    // どのファイルか:パスがあれば(ファイルシステム, inode)、なければ実体の場所
+    let key = match &f.path {
+        Some(path) => (p.vfs.device_of(path, true)?, f.file.stat().ino),
+        None => (u64::MAX, Arc::as_ptr(&f.file) as *const () as u64),
+    };
+    match op & !LOCK_NB {
+        LOCK_UN => {
+            if f.flock.lock().take().is_some() {
+                crate::fs::flock::unlock(key, owner);
+            }
+        }
+        kind @ (LOCK_SH | LOCK_EX) => {
+            // 待っているあいだに外したことになるので、印は先に消しておき、取れたら付ける
+            f.flock.lock().take();
+            crate::fs::flock::lock(key, owner, kind == LOCK_EX, op & LOCK_NB != 0)?;
+            *f.flock.lock() = Some(key);
+        }
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(0)
+}
+
 /// eventfd2(initval, flags):数え 1 つだけのファイルを作る。
 /// flags は EFD_SEMAPHORE(1)、EFD_NONBLOCK(O_NONBLOCK と同じ)、EFD_CLOEXEC(O_CLOEXEC と同じ)
 pub fn eventfd2(p: &mut Process, init: u64, flags: u64) -> Result<u64, Errno> {

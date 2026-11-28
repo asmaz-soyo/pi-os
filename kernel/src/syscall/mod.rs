@@ -24,6 +24,7 @@ pub mod nr {
     pub const EPOLL_CTL: u64 = 21;
     pub const EPOLL_PWAIT: u64 = 22;
     pub const DUP: u64 = 23;
+    pub const FLOCK: u64 = 32;
     pub const DUP3: u64 = 24;
     pub const EVENTFD2: u64 = 19;
     pub const PIPE2: u64 = 59;
@@ -250,6 +251,7 @@ table! {
     nr::DUP3, "dup3", 3 => |p, a| result(fs::dup3(p, a[0], a[1], a[2]));
     nr::FCNTL, "fcntl", 3 => |p, a| result(fs::fcntl(p, a[0], a[1], a[2]));
     nr::IOCTL, "ioctl", 3 => |p, a| result(fs::ioctl(p, a[0], a[1], a[2]));
+    nr::FLOCK, "flock", 2 => |p, a| result(fs::flock(p, a[0], a[1]));
     nr::MKNODAT, "mknodat", 4 => |p, a| result(fs::mknodat(p, a[0], a[1], a[2]));
     nr::MKDIRAT, "mkdirat", 3 => |p, a| result(fs::mkdirat(p, a[0], a[1], a[2]));
     nr::UNLINKAT, "unlinkat", 3 => |p, a| result(fs::unlinkat(p, a[0], a[1], a[2]));
@@ -458,6 +460,8 @@ mod tests_eth;
 mod tests_eventfd;
 #[cfg(test)]
 mod tests_fifo;
+#[cfg(test)]
+mod tests_flock;
 #[cfg(test)]
 mod tests_futex;
 #[cfg(test)]

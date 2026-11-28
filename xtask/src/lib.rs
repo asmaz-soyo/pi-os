@@ -599,6 +599,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("madvise", &[]),
     ("eventfd", &[]),
     ("rlimit", &[]),
+    ("flock", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["expr", "6", "*", "7"]),
