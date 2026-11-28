@@ -770,6 +770,28 @@ pub fn chdir(p: &mut Process, path: u64) -> Result<u64, Errno> {
 
 const O_CLOEXEC: u64 = 0o2000000;
 
+/// eventfd2(initval, flags):数え 1 つだけのファイルを作る。
+/// flags は EFD_SEMAPHORE(1)、EFD_NONBLOCK(O_NONBLOCK と同じ)、EFD_CLOEXEC(O_CLOEXEC と同じ)
+pub fn eventfd2(p: &mut Process, init: u64, flags: u64) -> Result<u64, Errno> {
+    const EFD_SEMAPHORE: u64 = 1;
+    const EFD_NONBLOCK: u64 = 0o4000;
+    if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let file = crate::fs::eventfd::EventFd::new(
+        init & 0xffff_ffff, // initval は unsigned int
+        flags & EFD_SEMAPHORE != 0,
+        flags & EFD_NONBLOCK != 0,
+    );
+    let fd = p
+        .fds
+        .insert(OpenFile::new(Arc::new(file), crate::fs::vfs::O_RDWR))?;
+    if flags & O_CLOEXEC != 0 {
+        p.fds.set_cloexec(fd as u64, true)?;
+    }
+    Ok(fd as u64)
+}
+
 /// pipe2(fds, flags):パイプを作り、読む側と書く側の fd を `int fds[2]` に書く。
 pub fn pipe2(p: &mut Process, fds: u64, flags: u64) -> Result<u64, Errno> {
     const O_NONBLOCK: u64 = 0o4000;

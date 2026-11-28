@@ -25,6 +25,7 @@ pub mod nr {
     pub const EPOLL_PWAIT: u64 = 22;
     pub const DUP: u64 = 23;
     pub const DUP3: u64 = 24;
+    pub const EVENTFD2: u64 = 19;
     pub const PIPE2: u64 = 59;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
@@ -237,6 +238,7 @@ macro_rules! table {
 
 table! {
     nr::GETCWD, "getcwd", 2 => |p, a| result(fs::getcwd(p, a[0], a[1]));
+    nr::EVENTFD2, "eventfd2", 2 => |p, a| result(fs::eventfd2(p, a[0], a[1]));
     nr::EPOLL_CREATE1, "epoll_create1", 1 => |p, a| result(time::epoll_create1(p));
     nr::EPOLL_CTL, "epoll_ctl", 4 => |p, a| result(time::epoll_ctl(p, a[0], a[1], a[2], a[3]));
     nr::EPOLL_PWAIT, "epoll_pwait", 4
@@ -446,6 +448,8 @@ pub fn dispatch(p: &mut Process, nr: u64, a: [u64; 6]) -> Action {
 mod tests_chmod;
 #[cfg(test)]
 mod tests_eth;
+#[cfg(test)]
+mod tests_eventfd;
 #[cfg(test)]
 mod tests_fifo;
 #[cfg(test)]
