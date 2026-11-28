@@ -1,9 +1,10 @@
 //! tmpfs:メモリの上の、書けるファイルシステム(`/tmp`)。
 //!
-//! パスをキーにした表で、ファイルとディレクトリを持つ。中身は `Vec<u8>`。
+//! パスをキーにした表で、ファイルとディレクトリを持つ。中身は物理メモリのページ(`fs::pages`)に置く。
 //! 消したファイルも、開いている間は中身が残る(`Arc` で参照されているため)。
 
 use crate::Errno;
+use crate::fs::pages::{PageStore, Pages};
 use crate::fs::vfs::{DirEntry, File, FileKind, FileSystem, Stat, Timespec};
 use crate::sync::SpinLock;
 use alloc::collections::BTreeMap;
@@ -101,7 +102,7 @@ macro_rules! meta_ops {
 }
 
 struct TmpFile {
-    data: SpinLock<Vec<u8>>,
+    data: Pages,
     meta: SpinLock<Meta>,
     ino: u64,
 }
@@ -110,31 +111,22 @@ impl File for TmpFile {
     meta_ops!();
 
     fn stat(&self) -> Stat {
-        let size = self.data.lock().len() as u64;
+        let size = self.data.len();
         Meta::stat(&self.meta, FileKind::Regular, size, self.ino)
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-        let data = self.data.lock();
-        let start = (offset as usize).min(data.len());
-        let n = buf.len().min(data.len() - start);
-        buf[..n].copy_from_slice(&data[start..start + n]);
-        Ok(n)
+        Ok(self.data.read(offset, buf))
     }
 
     fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
-        let mut data = self.data.lock();
-        let end = offset as usize + buf.len();
-        if data.len() < end {
-            data.resize(end, 0);
-        }
-        data[offset as usize..end].copy_from_slice(buf);
+        let n = self.data.write(offset, buf)?;
         Meta::modified(&self.meta);
-        Ok(buf.len())
+        Ok(n)
     }
 
     fn truncate(&self, len: u64) -> Result<(), Errno> {
-        self.data.lock().resize(len as usize, 0);
+        self.data.truncate(len);
         Meta::modified(&self.meta);
         Ok(())
     }
@@ -204,6 +196,8 @@ impl File for TmpNode {
 pub struct Tmpfs {
     nodes: SpinLock<BTreeMap<String, Arc<dyn File>>>,
     next_ino: AtomicU64,
+    /// ファイルの中身を置くページ
+    store: alloc::sync::Arc<PageStore>,
 }
 
 /// 親ディレクトリのパス(`/a/b` → `/a`、`/a` → `/`)
@@ -238,7 +232,8 @@ fn drop_name(f: &Arc<dyn File>) {
 }
 
 impl Tmpfs {
-    pub fn new() -> Self {
+    /// 中身のページを `phys` から取り、全体で `max_pages` ページまで使う tmpfs
+    pub fn with_memory(phys: &'static dyn hal::mmu::PhysMemory, max_pages: usize) -> Self {
         let mut nodes: BTreeMap<String, Arc<dyn File>> = BTreeMap::new();
         nodes.insert(
             String::from("/"),
@@ -250,6 +245,7 @@ impl Tmpfs {
         Self {
             nodes: SpinLock::new(nodes),
             next_ino: AtomicU64::new(2),
+            store: PageStore::new(phys, max_pages),
         }
     }
 
@@ -266,6 +262,15 @@ impl Tmpfs {
     }
 }
 
+#[cfg(test)]
+impl Tmpfs {
+    /// テスト用:偽の物理メモリに置き、ページの数はほぼ無制限
+    pub fn new() -> Self {
+        Self::with_memory(crate::mm::user::tests::FakePhys::leak(), usize::MAX / 2)
+    }
+}
+
+#[cfg(test)]
 impl Default for Tmpfs {
     fn default() -> Self {
         Self::new()
@@ -275,7 +280,15 @@ impl Default for Tmpfs {
 impl FileSystem for Tmpfs {
     /// 種類:tmpfs
     fn statfs(&self) -> Result<crate::fs::vfs::StatFs, crate::Errno> {
-        Ok(crate::fs::vfs::StatFs::of_kind(0x0102_1994))
+        let (max, used) = self.store.usage();
+        let free = (max - used) as u64;
+        Ok(crate::fs::vfs::StatFs {
+            block_size: hal::addr::PAGE_SIZE,
+            blocks: max as u64,
+            free_blocks: free,
+            avail_blocks: free,
+            ..crate::fs::vfs::StatFs::of_kind(0x0102_1994)
+        })
     }
 
     /// 名前は VFS を通してしか変わらないので、dentry キャッシュに覚えてよい
@@ -291,7 +304,7 @@ impl FileSystem for Tmpfs {
         let mut nodes = self.nodes.lock();
         Self::check_new(&nodes, path)?;
         let file: Arc<dyn File> = Arc::new(TmpFile {
-            data: SpinLock::new(Vec::new()),
+            data: Pages::new(self.store.clone()),
             meta: Meta::new(mode),
             ino: self.next_ino.fetch_add(1, Ordering::Relaxed),
         });
@@ -437,6 +450,85 @@ mod tests {
     use super::*;
     use crate::Errno;
     use crate::fs::vfs::{FileKind, FileSystem};
+
+    use crate::mm::user::tests::FakePhys;
+    use hal::addr::PAGE_SIZE;
+
+    /// 物理メモリ(偽)と、使えるページの数を決めた tmpfs
+    fn on_pages(max_pages: usize) -> (Tmpfs, &'static FakePhys) {
+        let phys = FakePhys::leak();
+        (Tmpfs::with_memory(phys, max_pages), phys)
+    }
+
+    #[test]
+    fn file_contents_live_in_physical_pages_not_the_kernel_heap() {
+        // 中身はページ(フレーム)に置く。カーネルのヒープ(数 MB)は大きなファイルを持てない
+        let (fs, phys) = on_pages(100);
+        let f = fs.create("/big", 0o644).unwrap();
+        let data: Vec<u8> = (0..3 * PAGE_SIZE as usize + 10)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        assert_eq!(f.write(0, &data), Ok(data.len()));
+        assert_eq!(phys.live_frames(), 4);
+        let mut back = alloc::vec![0u8; data.len() + 5];
+        assert_eq!(f.read(0, &mut back), Ok(data.len()));
+        assert_eq!(&back[..data.len()], &data[..]);
+        // ページをまたぐ読み書き
+        f.write(PAGE_SIZE - 2, b"abcd").unwrap();
+        let mut mid = [0u8; 4];
+        f.read(PAGE_SIZE - 2, &mut mid).unwrap();
+        assert_eq!(&mid, b"abcd");
+    }
+
+    #[test]
+    fn holes_take_no_pages_and_read_as_zeros() {
+        let (fs, phys) = on_pages(100);
+        let f = fs.create("/sparse", 0o644).unwrap();
+        f.write(10 * PAGE_SIZE, b"z").unwrap();
+        assert_eq!(phys.live_frames(), 1);
+        assert_eq!(f.stat().size, 10 * PAGE_SIZE + 1);
+        let mut buf = [9u8; 3];
+        f.read(5 * PAGE_SIZE, &mut buf).unwrap();
+        assert_eq!(buf, [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_full_tmpfs_says_enospc_and_keeps_what_fit() {
+        // Linux と同じ:入らなければ ENOSPC。途中まで書けたなら、書けた分を返す
+        let (fs, _) = on_pages(2);
+        let f = fs.create("/a", 0o644).unwrap();
+        let data = alloc::vec![1u8; 3 * PAGE_SIZE as usize];
+        assert_eq!(f.write(0, &data), Ok(2 * PAGE_SIZE as usize));
+        assert_eq!(f.write(2 * PAGE_SIZE, b"x"), Err(Errno::ENOSPC));
+        assert_eq!(f.stat().size, 2 * PAGE_SIZE);
+        let g = fs.create("/b", 0o644).unwrap();
+        assert_eq!(g.write(0, b"y"), Err(Errno::ENOSPC));
+        let st = fs.statfs().unwrap();
+        assert_eq!(
+            (st.block_size, st.blocks, st.free_blocks),
+            (PAGE_SIZE, 2, 0)
+        );
+    }
+
+    #[test]
+    fn truncating_and_removing_give_the_pages_back() {
+        let (fs, phys) = on_pages(4);
+        let f = fs.create("/a", 0o644).unwrap();
+        f.write(0, &alloc::vec![7u8; 4 * PAGE_SIZE as usize])
+            .unwrap();
+        f.truncate(PAGE_SIZE + 1).unwrap();
+        assert_eq!(phys.live_frames(), 2);
+        // 縮めたあとに伸ばすと、切った先は 0
+        f.truncate(PAGE_SIZE + 3).unwrap();
+        let mut buf = [9u8; 3];
+        f.read(PAGE_SIZE, &mut buf).unwrap();
+        assert_eq!(buf, [7, 0, 0]);
+        assert_eq!(fs.statfs().unwrap().free_blocks, 2);
+        fs.unlink("/a", false).unwrap();
+        drop(f);
+        assert_eq!(phys.live_frames(), 0);
+        assert_eq!(fs.statfs().unwrap().free_blocks, 4);
+    }
 
     #[test]
     fn created_files_can_be_written_and_read_back() {

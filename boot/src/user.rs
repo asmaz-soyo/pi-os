@@ -503,7 +503,12 @@ fn vfs() -> (Arc<Vfs>, Arc<dyn File>) {
             }
         };
         vfs.mount("/dev", Arc::new(Devfs::new(console.clone())));
-        vfs.mount("/tmp", Arc::new(kernel::fs::tmpfs::Tmpfs::new()));
+        // 中身はフレームに置く。使えるのは Linux の tmpfs と同じく、物理メモリの半分まで
+        let half = kernel::mm::frame_stats().1 / 2;
+        vfs.mount(
+            "/tmp",
+            Arc::new(kernel::fs::tmpfs::Tmpfs::with_memory(&KERNEL_PHYS, half)),
+        );
         vfs.mount("/proc", Arc::new(kernel::fs::procfs::Procfs::new()));
         // /proc/mounts に見せる記録(df などが読む)
         kernel::fs::record_mount("devtmpfs", "/dev", "devtmpfs");

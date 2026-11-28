@@ -309,6 +309,20 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn tmp_holds_a_file_larger_than_the_kernel_heap() {
+            // /tmp(tmpfs)の中身はページに置くので、カーネルのヒープ(4MB)より大きなファイルも持てる。
+            // 2 倍ずつ 16MB まで育て、消すと使っていたページが空く
+            let script = b"cd /tmp; echo x > grow
+                for i in $(seq 23); do cat grow grow > next; mv next grow; done
+                test $(wc -c < grow) -eq 16777216 || exit 3
+                set -- $(df /tmp | tail -n 1); test $3 -ge 16384 || exit 4
+                rm grow
+                set -- $(df /tmp | tail -n 1); test $3 -lt 1024";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn proc_self_exe_is_the_running_program() {
             // ls は BusyBox のアプレット(/bin/ls → /bin/busybox)なので、ls が見る自分の
             // /proc/self/exe は /bin/busybox を指す(readlink のアプレットは入れていない)。
