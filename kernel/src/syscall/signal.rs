@@ -101,8 +101,30 @@ pub fn kill(p: &mut Process, pid: i64, sig: u64) -> Result<u64, Errno> {
     if sig != 0 && !valid(sig) {
         return Err(Errno::EINVAL);
     }
-    let target: Pid = if pid > 0 { pid as Pid } else { p.tgid };
-    PROCESSES.send_group(target, sig as u32)?;
+    let pid = pid as i32;
+    if pid > 0 {
+        PROCESSES.send_group(pid as Pid, sig as u32)?;
+        return Ok(0);
+    }
+    // 0:自分のグループ、-1:自分と init(1)のほかの全部、それより小さい:グループ -pid
+    let targets: alloc::vec::Vec<Pid> = match pid {
+        -1 => PROCESSES
+            .all_processes()
+            .into_iter()
+            .filter(|&t| t != 1 && t != p.tgid)
+            .collect(),
+        0 => {
+            let (pgid, _) = PROCESSES.job_of(p.tgid).ok_or(Errno::ESRCH)?;
+            PROCESSES.members_of(pgid)
+        }
+        _ => PROCESSES.members_of(pid.unsigned_abs() as Pid),
+    };
+    if targets.is_empty() {
+        return Err(Errno::ESRCH);
+    }
+    for t in targets {
+        PROCESSES.send_group(t, sig as u32)?;
+    }
     Ok(0)
 }
 

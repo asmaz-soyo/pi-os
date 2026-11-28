@@ -204,6 +204,7 @@ fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, 
     p.name = String::from(path.rsplit('/').next().unwrap_or(&path));
     PROCESSES.rename(p.pid, &p.name);
     PROCESSES.set_exe(p.pid, &exe);
+    PROCESSES.mark_execed(p.tgid);
     p.exe = exe;
     p.entry = loaded;
     p.mem.set_brk(loaded.brk);
@@ -225,10 +226,11 @@ const WNOHANG: u64 = 1;
 pub fn wait4(p: &mut Process, pid: i64, status: u64, options: u64) -> Result<u64, Errno> {
     let filter = if pid > 0 { Some(pid as u32) } else { None };
     let found = if options & WNOHANG != 0 {
-        PROCESSES.wait_child(p.pid, filter)?
+        PROCESSES.wait_child(p.process_id(), filter)?
     } else {
-        // 子が終わるのを眠って待つ(終わった子があれば、すぐ返る)
-        let me = p.pid;
+        // 子が終わるのを眠って待つ(終わった子があれば、すぐ返る)。子はプロセスのもので、
+        // どのスレッドからでも待てる
+        let me = p.process_id();
         Some(crate::wait::wait_event_intr(
             &[&crate::process::CHILD_WQ],
             || PROCESSES.wait_child(me, filter).transpose(),
@@ -242,4 +244,49 @@ pub fn wait4(p: &mut Process, pid: i64, status: u64, options: u64) -> Result<u64
             .copy_to_user(VirtAddr(status), &st.wait_status().to_le_bytes())?;
     }
     Ok(child as u64)
+}
+
+/// setpgid(pid, pgid)。pid が 0 なら自分、pgid が 0 なら pid と同じ番号(新しいグループ)
+pub fn setpgid(p: &mut Process, pid: u64, pgid: u64) -> Result<u64, Errno> {
+    let (pid, pgid) = (pid as i32, pgid as i32);
+    if pid < 0 || pgid < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let target = if pid == 0 {
+        p.tgid
+    } else {
+        pid as crate::process::Pid
+    };
+    let pgid = if pgid == 0 {
+        target
+    } else {
+        pgid as crate::process::Pid
+    };
+    PROCESSES.setpgid(p.tgid, target, pgid)?;
+    Ok(0)
+}
+
+/// getpgid(pid)。pid が 0 なら自分(getpgrp と同じ)
+pub fn getpgid(p: &mut Process, pid: u64) -> Result<u64, Errno> {
+    let target = if pid as i32 == 0 {
+        p.tgid
+    } else {
+        pid as i32 as crate::process::Pid
+    };
+    Ok(PROCESSES.job_of(target).ok_or(Errno::ESRCH)?.0 as u64)
+}
+
+/// getsid(pid)
+pub fn getsid(p: &mut Process, pid: u64) -> Result<u64, Errno> {
+    let target = if pid as i32 == 0 {
+        p.tgid
+    } else {
+        pid as i32 as crate::process::Pid
+    };
+    Ok(PROCESSES.job_of(target).ok_or(Errno::ESRCH)?.1 as u64)
+}
+
+/// setsid()
+pub fn setsid(p: &mut Process) -> Result<u64, Errno> {
+    Ok(PROCESSES.setsid(p.tgid)? as u64)
 }

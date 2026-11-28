@@ -607,6 +607,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("nonblock", &[]),
     ("seqpacket", &[]),
     ("cowfork", &[]),
+    ("pgrp", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["uname", "-sm"]),

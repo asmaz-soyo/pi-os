@@ -470,3 +470,93 @@ fn exit_ends_the_thread_and_exit_group_the_whole_group() {
         Action::ExitGroup(4)
     );
 }
+
+#[test]
+fn process_groups_follow_linux_rules() {
+    // 親 400(init が動かしたもの:自分のグループとセッションの長)と、その子 401・402
+    let (mut parent, _) = process();
+    parent.pid = 400;
+    parent.tgid = 400;
+    PROCESSES.insert(400, process().0);
+    let child = |pid| {
+        let (mut c, _) = process();
+        c.ppid = 400;
+        c.tgid = pid;
+        PROCESSES.insert(pid, c);
+    };
+    child(401);
+    child(402);
+    assert_eq!(call(&mut parent, nr::GETPGID, [0, 0, 0, 0, 0, 0]), 400);
+    assert_eq!(call(&mut parent, nr::GETSID, [0, 0, 0, 0, 0, 0]), 400);
+    // 子は親のグループとセッションを受け継ぐ
+    assert_eq!(call(&mut parent, nr::GETPGID, [401, 0, 0, 0, 0, 0]), 400);
+    assert_eq!(call(&mut parent, nr::GETSID, [402, 0, 0, 0, 0, 0]), 400);
+    // 子を自分のグループの長に、もう 1 人の子をそのグループに
+    assert_eq!(call(&mut parent, nr::SETPGID, [401, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut parent, nr::GETPGID, [401, 0, 0, 0, 0, 0]), 401);
+    assert_eq!(call(&mut parent, nr::SETPGID, [402, 401, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut parent, nr::GETPGID, [402, 0, 0, 0, 0, 0]), 401);
+    // ないグループには入れない、セッションの長は変えられない、負の番号は EINVAL
+    assert_eq!(
+        call(&mut parent, nr::SETPGID, [402, 499, 0, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+    assert_eq!(
+        call(&mut parent, nr::SETPGID, [0, 401, 0, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+    assert_eq!(
+        call(&mut parent, nr::SETPGID, [0, -1i64 as u64, 0, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+    // 自分の子でなければ ESRCH、exec したあとの子は EACCES
+    assert_eq!(
+        call(&mut parent, nr::SETPGID, [1, 0, 0, 0, 0, 0]),
+        err(Errno::ESRCH)
+    );
+    PROCESSES.mark_execed(402);
+    assert_eq!(
+        call(&mut parent, nr::SETPGID, [402, 0, 0, 0, 0, 0]),
+        err(Errno::EACCES)
+    );
+    // グループの長(400 は自分のグループの長)は setsid できない
+    assert_eq!(
+        call(&mut parent, nr::SETSID, [0, 0, 0, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+    assert_eq!(
+        call(&mut parent, nr::GETPGID, [499, 0, 0, 0, 0, 0]),
+        err(Errno::ESRCH)
+    );
+    // グループあての kill:401 と 402 に届く
+    assert_eq!(
+        call(&mut parent, nr::KILL, [-401i64 as u64, 15, 0, 0, 0, 0]),
+        0
+    );
+    assert_ne!(PROCESSES.pending(401), 0);
+    assert_ne!(PROCESSES.pending(402), 0);
+    assert_eq!(
+        call(&mut parent, nr::KILL, [-499i64 as u64, 0, 0, 0, 0, 0]),
+        err(Errno::ESRCH)
+    );
+    for pid in [400, 401, 402] {
+        PROCESSES.exit(pid, ExitStatus::Code(0));
+    }
+}
+
+#[test]
+fn a_child_forked_by_a_thread_belongs_to_the_process() {
+    // Linux と同じ:スレッドが fork した子の親はプロセス(tgid)。ほかのスレッドも wait4 で待てる
+    let (mut leader, _) = process();
+    leader.pid = 500;
+    leader.tgid = 500;
+    let mut worker = leader.thread();
+    worker.pid = 501;
+    let child = fork(&mut worker);
+    assert_eq!(child.ppid, 500);
+    PROCESSES.insert(502, child);
+    PROCESSES.exit(502, ExitStatus::Code(4));
+    let status = SCRATCH + 0x100;
+    assert_eq!(call(&mut leader, nr::WAIT4, [502, status, 0, 0, 0, 0]), 502);
+    assert_eq!(get(&mut leader, status, 4), (4u32 << 8).to_le_bytes());
+}

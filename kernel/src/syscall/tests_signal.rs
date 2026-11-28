@@ -148,3 +148,31 @@ fn fork_copies_the_handlers_and_a_thread_shares_them() {
     child.sig_blocked = 5;
     assert_eq!(p.sig_blocked, 0);
 }
+
+#[test]
+fn a_process_signal_goes_to_a_thread_that_does_not_block_it() {
+    // Linux と同じ:プロセスあてのシグナルは、ブロックしていないスレッドに届く(最初のスレッドが
+    // ブロックしていれば、ほかのスレッドに)。どのスレッドもブロックしていれば、最初のスレッドで保留
+    let (mut leader, _) = process();
+    leader.pid = 9300;
+    leader.tgid = 9300;
+    let mut worker = leader.thread();
+    worker.pid = 9301;
+    PROCESSES.insert(9300, leader);
+    PROCESSES.insert(9301, worker);
+    PROCESSES.set_blocked(9300, bit(SIGCHLD));
+    PROCESSES.send_group(9300, SIGCHLD).unwrap();
+    assert_eq!(PROCESSES.pending(9300), 0);
+    assert_eq!(PROCESSES.pending(9301), bit(SIGCHLD));
+    // ブロックしていなければ、最初のスレッドに
+    PROCESSES.send_group(9300, SIGUSR1).unwrap();
+    assert_eq!(PROCESSES.pending(9300), bit(SIGUSR1));
+    // 全部がブロックしていれば、最初のスレッドで保留
+    PROCESSES.set_blocked(9301, bit(SIGTERM));
+    PROCESSES.set_blocked(9300, bit(SIGTERM));
+    PROCESSES.send_group(9300, SIGTERM).unwrap();
+    assert_eq!(PROCESSES.pending(9300), bit(SIGUSR1) | bit(SIGTERM));
+    for pid in [9301, 9300] {
+        PROCESSES.exit(pid, crate::process::ExitStatus::Code(0));
+    }
+}

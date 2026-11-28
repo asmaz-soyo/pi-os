@@ -220,6 +220,11 @@ impl Process {
         self.child_with(self.mem.share())
     }
 
+    /// プロセス(スレッドのグループ)の番号。グループがまだ決まっていなければ自分の番号
+    pub fn process_id(&self) -> Pid {
+        if self.tgid == 0 { self.pid } else { self.tgid }
+    }
+
     /// 子のプロセス(fork と vfork):メモリは `mem`、ほかは自分の写し
     fn child_with(&self, mem: UserMemory) -> Process {
         Process {
@@ -228,7 +233,9 @@ impl Process {
             clear_child_tid: 0,
             name: self.name.clone(),
             exe: self.exe.clone(),
-            ppid: self.pid,
+            // 親はプロセス(どのスレッドが fork しても同じ。SIGCHLD もプロセスに届き、
+            // どのスレッドも wait4 で待てる)
+            ppid: self.process_id(),
             new_space: self.new_space,
             mem,
             entry: self.entry,
@@ -266,8 +273,19 @@ struct ThreadInfo {
     exe: String,
 }
 
+/// プロセス(スレッドのグループ)ごとの、プロセスグループとセッション
+#[derive(Clone, Copy)]
+struct Job {
+    pgid: Pid,
+    sid: Pid,
+    /// execve した(親は、exec したあとの子のグループを変えられない)
+    execed: bool,
+}
+
 pub struct ProcessTable {
     live: SpinLock<BTreeMap<Pid, Process>>,
+    /// プロセス(tgid)→ グループとセッション。fork で親から受け継ぐ
+    jobs: SpinLock<BTreeMap<Pid, Job>>,
     /// 動いているスレッドの情報。システムコールで取り出されている間も
     /// 引ける(/proc 用、グループのスレッドを探すため)
     info: SpinLock<BTreeMap<Pid, ThreadInfo>>,
@@ -284,6 +302,7 @@ impl ProcessTable {
     pub const fn new() -> Self {
         Self {
             live: SpinLock::new(BTreeMap::new()),
+            jobs: SpinLock::new(BTreeMap::new()),
             info: SpinLock::new(BTreeMap::new()),
             signals: SpinLock::new(BTreeMap::new()),
             masks: SpinLock::new(BTreeMap::new()),
@@ -294,6 +313,20 @@ impl ProcessTable {
     pub fn insert(&self, pid: Pid, mut p: Process) {
         if p.tgid == 0 {
             p.tgid = pid; // グループがまだない:スレッドが 1 つのプロセス
+        }
+        if p.tgid == pid {
+            // 新しいプロセス:親のグループとセッションを受け継ぐ。親がいなければ(init が動かした)
+            // 自分が長の、新しいグループとセッション
+            let mut jobs = self.jobs.lock();
+            let job = jobs.get(&p.ppid).copied().map_or(
+                Job {
+                    pgid: pid,
+                    sid: pid,
+                    execed: false,
+                },
+                |j| Job { execed: false, ..j },
+            );
+            jobs.insert(pid, job);
         }
         self.info.lock().insert(
             pid,
@@ -353,18 +386,27 @@ impl ProcessTable {
         crate::wait::POLL_WQ.wake_all();
     }
 
-    /// プロセス(スレッドのグループ `tgid`)に送る。受け取るのは最初のスレッド(いなければほかの
-    /// スレッド)。`sig` が 0 なら、いるかを確かめるだけ。いなければ ESRCH
+    /// プロセス(スレッドのグループ `tgid`)に送る。受け取るのは、そのシグナルをブロックしていない
+    /// スレッド(最初のスレッドを先に見る。Linux と同じ)。全部がブロックしていれば最初のスレッドで
+    /// 保留にする。`sig` が 0 なら、いるかを確かめるだけ。いなければ ESRCH
     pub fn send_group(&self, tgid: Pid, sig: u32) -> Result<(), crate::Errno> {
-        let threads = self.threads_of(tgid);
-        let target = if threads.contains(&tgid) {
-            tgid
-        } else {
-            *threads.first().ok_or(crate::Errno::ESRCH)?
-        };
-        if sig != 0 {
-            self.send(target, sig);
+        let mut threads = self.threads_of(tgid);
+        if threads.is_empty() {
+            return Err(crate::Errno::ESRCH);
         }
+        // 最初のスレッド(番号がグループと同じ)を先頭に
+        threads.sort_by_key(|&t| t != tgid);
+        if sig == 0 {
+            return Ok(()); // いるかどうかを確かめるだけ
+        }
+        let blocked =
+            |t: &Pid| self.masks.lock().get(t).copied().unwrap_or(0) & crate::signal::bit(sig) != 0;
+        let target = threads
+            .iter()
+            .copied()
+            .find(|t| !blocked(t))
+            .unwrap_or(threads[0]);
+        self.send(target, sig);
         Ok(())
     }
 
@@ -440,6 +482,74 @@ impl ProcessTable {
 
     /// スレッドを終える。メモリはここで返し(ほかのスレッドが使っていなければ)、グループの
     /// 最初のスレッドなら終わり方を残す(親が wait4 で受け取る)。ほかのスレッドは何も残さない
+    /// execve した(グループの印)
+    pub fn mark_execed(&self, tgid: Pid) {
+        if let Some(j) = self.jobs.lock().get_mut(&tgid) {
+            j.execed = true;
+        }
+    }
+
+    /// (プロセスグループ, セッション)。`pid` はスレッドの番号でもよい
+    pub fn job_of(&self, pid: Pid) -> Option<(Pid, Pid)> {
+        let tgid = self.group_of(pid).unwrap_or(pid);
+        self.jobs.lock().get(&tgid).map(|j| (j.pgid, j.sid))
+    }
+
+    /// プロセスグループ `pgid` のプロセス(tgid)
+    pub fn members_of(&self, pgid: Pid) -> alloc::vec::Vec<Pid> {
+        self.jobs
+            .lock()
+            .iter()
+            .filter(|(_, j)| j.pgid == pgid)
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// すべてのプロセス(tgid)
+    pub fn all_processes(&self) -> alloc::vec::Vec<Pid> {
+        self.jobs.lock().keys().copied().collect()
+    }
+
+    /// setpgid:`caller` が、自分か子の `target` をグループ `pgid` に入れる(Linux と同じ確かめ)
+    pub fn setpgid(&self, caller: Pid, target: Pid, pgid: Pid) -> Result<(), crate::Errno> {
+        use crate::Errno;
+        let parent = self.info.lock().get(&target).map(|i| i.ppid);
+        let mut jobs = self.jobs.lock();
+        let me = *jobs.get(&caller).ok_or(Errno::ESRCH)?;
+        let it = *jobs.get(&target).ok_or(Errno::ESRCH)?;
+        if target != caller {
+            // 自分の子だけ。exec したあとの子は変えられない
+            if parent != Some(caller) {
+                return Err(Errno::ESRCH);
+            }
+            if it.execed {
+                return Err(Errno::EACCES);
+            }
+        }
+        // 別のセッションの子、セッションの長は変えられない
+        if it.sid != me.sid || it.sid == target {
+            return Err(Errno::EPERM);
+        }
+        // 自分の番号でない(新しくない)グループは、同じセッションにもうあること
+        if pgid != target && !jobs.values().any(|j| j.pgid == pgid && j.sid == me.sid) {
+            return Err(Errno::EPERM);
+        }
+        jobs.get_mut(&target).expect("checked above").pgid = pgid;
+        Ok(())
+    }
+
+    /// setsid:新しいセッションとグループを作って、その長になる。もうグループの長なら EPERM
+    pub fn setsid(&self, caller: Pid) -> Result<Pid, crate::Errno> {
+        let mut jobs = self.jobs.lock();
+        if jobs.values().any(|j| j.pgid == caller) {
+            return Err(crate::Errno::EPERM);
+        }
+        let j = jobs.get_mut(&caller).ok_or(crate::Errno::ESRCH)?;
+        j.pgid = caller;
+        j.sid = caller;
+        Ok(caller)
+    }
+
     pub fn exit(&self, pid: Pid, status: ExitStatus) {
         let info = self.info.lock().remove(&pid);
         self.signals.lock().remove(&pid);
@@ -457,6 +567,9 @@ impl ProcessTable {
             .or(info.as_ref().map(|i| i.tgid))
             .unwrap_or(pid);
         drop(process);
+        if tgid == pid {
+            self.jobs.lock().remove(&pid);
+        }
         // exit_group で、終わり方はもう残してある
         if tgid == pid && !self.zombies.lock().contains_key(&pid) {
             self.add_zombie(pid, ppid, status);

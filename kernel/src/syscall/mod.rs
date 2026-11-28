@@ -89,6 +89,10 @@ pub mod nr {
     pub const RT_SIGPENDING: u64 = 136;
     pub const RT_SIGRETURN: u64 = 139;
     pub const UNAME: u64 = 160;
+    pub const SETPGID: u64 = 154;
+    pub const GETPGID: u64 = 155;
+    pub const GETSID: u64 = 156;
+    pub const SETSID: u64 = 157;
     pub const GETRLIMIT: u64 = 163;
     pub const SETRLIMIT: u64 = 164;
     pub const UMASK: u64 = 166;
@@ -333,6 +337,10 @@ table! {
         => |p, a| result(signal::rt_sigprocmask(p, a[0], a[1], a[2], a[3]));
     nr::RT_SIGPENDING, "rt_sigpending", 2 => |p, a| result(signal::rt_sigpending(p, a[0], a[1]));
     nr::RT_SIGRETURN, "rt_sigreturn", 0 => |p, a| Action::SigReturn;
+    nr::SETPGID, "setpgid", 2 => |p, a| result(proc::setpgid(p, a[0], a[1]));
+    nr::GETPGID, "getpgid", 1 => |p, a| result(proc::getpgid(p, a[0]));
+    nr::GETSID, "getsid", 1 => |p, a| result(proc::getsid(p, a[0]));
+    nr::SETSID, "setsid", 0 => |p, _a| result(proc::setsid(p));
     nr::UNAME, "uname", 1 => |p, a| result(misc::uname(p, a[0]));
     nr::GETRLIMIT, "getrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], 0, a[1]));
     nr::SETRLIMIT, "setrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], a[1], 0));

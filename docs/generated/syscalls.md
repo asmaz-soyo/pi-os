@@ -74,6 +74,10 @@
 | 135 | `rt_sigprocmask` | 4 |
 | 136 | `rt_sigpending` | 2 |
 | 139 | `rt_sigreturn` | 0 |
+| 154 | `setpgid` | 2 |
+| 155 | `getpgid` | 1 |
+| 156 | `getsid` | 1 |
+| 157 | `setsid` | 0 |
 | 160 | `uname` | 1 |
 | 163 | `getrlimit` | 2 |
 | 164 | `setrlimit` | 2 |
@@ -118,4 +122,4 @@
 | 291 | `statx` | 5 |
 | 437 | `openat2` | 4 |
 
-合計 112 個
+合計 116 個
