@@ -56,6 +56,7 @@ pub mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const SENDFILE: u64 = 71;
     pub const PSELECT6: u64 = 72;
     pub const PPOLL: u64 = 73;
     pub const READLINKAT: u64 = 78;
@@ -133,6 +134,7 @@ pub mod nr {
     pub const PRLIMIT64: u64 = 261;
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
+    pub const COPY_FILE_RANGE: u64 = 285;
     pub const STATX: u64 = 291;
     pub const OPENAT2: u64 = 437;
 }
@@ -287,6 +289,7 @@ table! {
     nr::WRITEV, "writev", 3 => |p, a| result(fs::writev(p, a[0], a[1], a[2]));
     nr::PREAD64, "pread64", 4 => |p, a| result(fs::pread64(p, a[0], a[1], a[2], a[3]));
     nr::PWRITE64, "pwrite64", 4 => |p, a| result(fs::pwrite64(p, a[0], a[1], a[2], a[3]));
+    nr::SENDFILE, "sendfile", 4 => |p, a| result(fs::sendfile(p, a[0], a[1], a[2], a[3]));
     nr::PSELECT6, "pselect6", 6 => |p, a| result(poll::pselect6(p, a[0], a[1], a[2], a[3], a[4]));
     nr::PPOLL, "ppoll", 5 => |p, a| result(poll::ppoll(p, a[0], a[1], a[2]));
     nr::READLINKAT, "readlinkat", 4 => |p, a| result(fs::readlinkat(p, a[0], a[1], a[2], a[3]));
@@ -390,6 +393,7 @@ table! {
     nr::RENAMEAT2, "renameat2", 5
         => |p, a| result(fs::renameat2(p, a[0], a[1], a[2], a[3], a[4]));
     nr::GETRANDOM, "getrandom", 3 => |p, a| result(misc::getrandom(p, a[0], a[1]));
+    nr::COPY_FILE_RANGE, "copy_file_range", 6 => |p, a| result(fs::copy_file_range(p, a));
     nr::STATX, "statx", 5 => |p, a| result(fs::statx(p, a[0], a[1], a[2], a[3], a[4]));
     nr::OPENAT2, "openat2", 4 => |p, a| result(fs::openat2(p, a[0], a[1], a[2], a[3]));
 }

@@ -432,26 +432,31 @@ fn read_into(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64,
     Ok(done)
 }
 
+/// 開いたファイルの今の位置に `data` を書き、位置を進める(追記なら終わりから)。書けた数
+fn write_at_position(f: &OpenFile, data: &[u8]) -> Result<usize, Errno> {
+    // 追記なら、書く直前のファイルの終わりから(ほかの fd が伸ばしていても、その後ろに)
+    if f.append.load(core::sync::atomic::Ordering::Relaxed) {
+        *f.offset.lock() = f.file.stat().size;
+    }
+    let offset = *f.offset.lock();
+    let written = f.file.write_with(offset, data, f.nonblocking())?;
+    *f.offset.lock() = offset + written as u64;
+    Ok(written)
+}
+
 /// ユーザーの `buf` からファイルに書く。位置を進める。
 fn write_from(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64, Errno> {
     let mut chunk = vec![0u8; CHUNK.min(count as usize)];
     let mut done = 0;
-    let append = f.append.load(core::sync::atomic::Ordering::Relaxed);
     while done < count {
         let n = (count - done).min(CHUNK as u64) as usize;
         p.mem
             .copy_from_user(VirtAddr(buf + done), &mut chunk[..n])?;
-        // 追記なら、書く直前のファイルの終わりから(ほかの fd が伸ばしていても、その後ろに)
-        if append {
-            *f.offset.lock() = f.file.stat().size;
-        }
-        let offset = *f.offset.lock();
-        let written = match f.file.write_with(offset, &chunk[..n], f.nonblocking()) {
+        let written = match write_at_position(f, &chunk[..n]) {
             Ok(w) => w,
             Err(_) if done > 0 => break,
             Err(e) => return Err(e),
         };
-        *f.offset.lock() = offset + written as u64;
         done += written as u64;
         if written < n {
             break;
@@ -1172,4 +1177,116 @@ pub fn pwrite64(p: &mut Process, fd: u64, buf: u64, count: u64, offset: u64) -> 
     let mut chunk = vec![0u8; CHUNK.min(count as usize)];
     p.mem.copy_from_user(VirtAddr(buf), &mut chunk)?;
     Ok(f.file.write(offset, &chunk)? as u64)
+}
+
+/// 1 回の copy_file_range・sendfile で写す大きさの上限(Linux の MAX_RW_COUNT)
+const MAX_RW_COUNT: u64 = 0x7fff_f000;
+
+/// ユーザーの位置のポインタ(`loff_t *`)。NULL なら None
+fn read_offset(p: &mut Process, ptr: u64) -> Result<Option<u64>, Errno> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut raw = [0u8; 8];
+    p.mem.copy_from_user(VirtAddr(ptr), &mut raw)?;
+    let off = i64::from_le_bytes(raw);
+    if off < 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(off as u64))
+}
+
+/// `src` の `from` から最大 `count` バイトを読み、`put` に渡す。渡せた数を返す
+/// (途中で誤りになったら、それまでの数。最初の誤りはそのまま返す)
+fn copy_out_of(
+    src: &OpenFile,
+    from: u64,
+    count: u64,
+    mut put: impl FnMut(&[u8]) -> Result<usize, Errno>,
+) -> Result<u64, Errno> {
+    let count = count.min(MAX_RW_COUNT);
+    let mut chunk = vec![0u8; CHUNK.min(count as usize)];
+    let mut done = 0;
+    while done < count {
+        let want = (count - done).min(CHUNK as u64) as usize;
+        let n = src.file.read(from + done, &mut chunk[..want])?;
+        if n == 0 {
+            break;
+        }
+        let w = match put(&chunk[..n]) {
+            Ok(w) => w,
+            Err(_) if done > 0 => break,
+            Err(e) => return Err(e),
+        };
+        done += w as u64;
+        if w < n {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// copy_file_range(fd_in, off_in, fd_out, off_out, len, flags):普通のファイルから普通のファイルへ、
+/// カーネルの中で写す。位置のポインタを渡せばそこから(ポインタを進め、ファイルの位置は変えない)、
+/// NULL ならファイルの位置から(位置を進める)
+pub fn copy_file_range(p: &mut Process, a: [u64; 6]) -> Result<u64, Errno> {
+    let [fd_in, off_in, fd_out, off_out, len, flags] = a;
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let src = readable(p, fd_in)?;
+    let dst = writable(p, fd_out)?;
+    if dst.append.load(core::sync::atomic::Ordering::Relaxed) {
+        return Err(Errno::EBADF);
+    }
+    if src.file.stat().kind != FileKind::Regular || dst.file.stat().kind != FileKind::Regular {
+        return Err(Errno::EINVAL);
+    }
+    let from = read_offset(p, off_in)?.unwrap_or(*src.offset.lock());
+    let to = read_offset(p, off_out)?.unwrap_or(*dst.offset.lock());
+    // 同じファイルの重なる範囲は写せない
+    if Arc::ptr_eq(&src.file, &dst.file) && from < to + len && to < from + len {
+        return Err(Errno::EINVAL);
+    }
+    let mut at = to;
+    let done = copy_out_of(&src, from, len, |data| {
+        let w = dst.file.write(at, data)?;
+        at += w as u64;
+        Ok(w)
+    })?;
+    for (ptr, f, start) in [(off_in, &src, from), (off_out, &dst, to)] {
+        if ptr != 0 {
+            p.mem
+                .copy_to_user(VirtAddr(ptr), &(start + done).to_le_bytes())?;
+        } else {
+            *f.offset.lock() = start + done;
+        }
+    }
+    Ok(done)
+}
+
+/// sendfile(out_fd, in_fd, offset, count):普通のファイルから、何にでも(パイプ、ソケットも)写す。
+/// 書く側は、その今の位置に書く
+pub fn sendfile(
+    p: &mut Process,
+    out_fd: u64,
+    in_fd: u64,
+    offset: u64,
+    count: u64,
+) -> Result<u64, Errno> {
+    let src = readable(p, in_fd)?;
+    let dst = writable(p, out_fd)?;
+    // 読む側は、位置を指して読めるもの(普通のファイル)だけ
+    if src.file.stat().kind != FileKind::Regular {
+        return Err(Errno::EINVAL);
+    }
+    let from = read_offset(p, offset)?.unwrap_or(*src.offset.lock());
+    let done = copy_out_of(&src, from, count, |data| write_at_position(&dst, data))?;
+    if offset != 0 {
+        p.mem
+            .copy_to_user(VirtAddr(offset), &(from + done).to_le_bytes())?;
+    } else {
+        *src.offset.lock() = from + done;
+    }
+    Ok(done)
 }

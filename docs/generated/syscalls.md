@@ -42,6 +42,7 @@
 | 66 | `writev` | 3 |
 | 67 | `pread64` | 4 |
 | 68 | `pwrite64` | 4 |
+| 71 | `sendfile` | 4 |
 | 72 | `pselect6` | 6 |
 | 73 | `ppoll` | 5 |
 | 78 | `readlinkat` | 4 |
@@ -119,7 +120,8 @@
 | 261 | `prlimit64` | 4 |
 | 276 | `renameat2` | 5 |
 | 278 | `getrandom` | 3 |
+| 285 | `copy_file_range` | 6 |
 | 291 | `statx` | 5 |
 | 437 | `openat2` | 4 |
 
-合計 116 個
+合計 118 個
