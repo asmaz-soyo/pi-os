@@ -65,6 +65,14 @@ fn fault_status(fsc: u64) -> (&'static str, Option<u64>) {
     }
 }
 
+/// EL0 からの書き込みが、権限のフォールトになったか(読み出し専用のページに書いた)。
+/// コピーオンライトのページへの書き込みは、これで分かる
+pub fn is_user_write_permission_fault(esr: u64) -> bool {
+    ExceptionClass::from_esr(esr) == ExceptionClass::DataAbortLowerEl
+        && esr & (1 << 6) != 0 // WnR:書き込み
+        && (0b00_1100..=0b00_1111).contains(&(esr & 0x3f)) // DFSC:権限のフォールト
+}
+
 /// ESR を人が読める形で表示するためのラッパー。
 #[derive(Debug, Clone, Copy)]
 pub struct Esr(pub u64);
@@ -113,6 +121,16 @@ mod tests {
 
     fn esr(ec: u32, iss: u32) -> u64 {
         ((ec as u64) << 26) | (1 << 25) | iss as u64
+    }
+
+    #[test]
+    fn user_write_permission_faults_are_recognised() {
+        // データアボート(EL0)、WnR、DFSC = 0b001111(権限のフォールト、レベル 3)
+        assert!(is_user_write_permission_fault(esr(0x24, (1 << 6) | 0x0f)));
+        // 読み出し、翻訳のフォールト、EL1 のデータアボートは違う
+        assert!(!is_user_write_permission_fault(esr(0x24, 0x0f)));
+        assert!(!is_user_write_permission_fault(esr(0x24, (1 << 6) | 0x07)));
+        assert!(!is_user_write_permission_fault(esr(0x25, (1 << 6) | 0x0f)));
     }
 
     #[test]

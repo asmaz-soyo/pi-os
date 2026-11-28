@@ -89,8 +89,12 @@ pub trait AddressSpace: Send {
 pub trait PhysMemory: Sync {
     /// 0 で埋めたフレームを1枚取る。
     fn alloc_frame(&self) -> Option<PhysAddr>;
-    /// フレームを返す。
+    /// フレームを返す(参照を 1 つ減らし、0 になったら空きに戻す)。
     fn release_frame(&self, pa: PhysAddr);
+    /// フレームの参照を 1 つ増やす(コピーオンライトで、2 つのアドレス空間が同じフレームを指すとき)。
+    fn add_ref(&self, pa: PhysAddr);
+    /// フレームを指している数。
+    fn ref_count(&self, pa: PhysAddr) -> usize;
     /// フレームの中身を指すポインタ(カーネルから読み書きするため)。
     ///
     /// # Safety

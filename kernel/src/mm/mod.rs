@@ -32,6 +32,19 @@ pub fn alloc_frames(count: usize) -> Result<PhysAddr, Errno> {
         .alloc_contiguous(count)
 }
 
+/// フレームの参照を1つ増やす(コピーオンライトで共有するとき)。
+pub fn add_ref(frame: PhysAddr) -> Result<(), Errno> {
+    FRAMES.lock().as_mut().ok_or(Errno::EINVAL)?.add_ref(frame)
+}
+
+/// フレームを指している数。
+pub fn ref_count(frame: PhysAddr) -> usize {
+    FRAMES
+        .lock()
+        .as_ref()
+        .map_or(0, |f| f.ref_count(frame) as usize)
+}
+
 /// フレームの参照を1つ減らす(0 になったら空きに戻る)。
 pub fn release_frame(frame: PhysAddr) -> Result<(), Errno> {
     FRAMES.lock().as_mut().ok_or(Errno::EINVAL)?.release(frame)

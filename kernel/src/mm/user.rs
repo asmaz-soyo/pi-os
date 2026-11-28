@@ -34,6 +34,9 @@ struct Space {
     pages: BTreeSet<u64>,
     /// PROT_NONE で予約したページ(まだ用意していない。mprotect で使えるようにする)
     reserved: BTreeSet<u64>,
+    /// コピーオンライトのページ:本当は書けるが、フレームをほかのアドレス空間と共有しているので
+    /// 読み出し専用にしてある。書くときに [`Space::make_private`] で自分だけのフレームにする
+    cow: BTreeSet<u64>,
     /// ヒープ(brk)の今の終わり
     brk: u64,
     /// 次に mmap で使うアドレス
@@ -105,9 +108,14 @@ impl UserMemory {
         self.inner.lock().phys
     }
 
-    /// 同じ中身・同じ権限のユーザー空間を `space` に作る(fork 用。共有はしない)
+    /// 同じ中身・同じ権限のユーザー空間を `space` に作る(fork 用。コピーオンライトで、共有はしない)
     pub fn fork(&mut self, space: Box<dyn AddressSpace>) -> Result<UserMemory, Errno> {
         Ok(Self::wrap(self.inner.lock().fork(space)?))
+    }
+
+    /// ユーザーの書き込みが権限のフォールトになった(コピーオンライトなら写して true)
+    pub fn write_fault(&mut self, va: VirtAddr) -> bool {
+        self.inner.lock().write_fault(va)
     }
 
     pub fn is_mapped(&self, va: VirtAddr) -> bool {
@@ -147,6 +155,7 @@ impl Space {
             phys,
             pages: BTreeSet::new(),
             reserved: BTreeSet::new(),
+            cow: BTreeSet::new(),
             brk: 0,
             mmap_next: 0,
         }
@@ -199,6 +208,7 @@ impl Space {
         let end = (va + len).align_up();
         while page < end {
             self.reserved.remove(&page.0);
+            self.cow.remove(&page.0);
             if self.pages.remove(&page.0)
                 && let Some(frame) = self.space.unmap_page(page)
             {
@@ -225,10 +235,20 @@ impl Space {
             if self.reserved.remove(&page.0) {
                 self.map_zeroed(page, PAGE_SIZE, flags)?;
             } else {
-                let frame = self.space.unmap_page(page).ok_or(Errno::EFAULT)?;
-                self.space
-                    .map_page(page, frame, flags)
-                    .map_err(|_| Errno::ENOMEM)?;
+                let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
+                // 共有しているフレームを書けるようにするなら、コピーオンライトのままにする
+                // (書いたときに写す。共有の相手のページは変えない)
+                let shared = flags.write && self.phys.ref_count(frame) > 1;
+                let mapped = MapFlags {
+                    write: flags.write && !shared,
+                    ..flags
+                };
+                self.remap(page, frame, mapped)?;
+                if shared {
+                    self.cow.insert(page.0);
+                } else {
+                    self.cow.remove(&page.0);
+                }
             }
             page = page + PAGE_SIZE;
         }
@@ -246,7 +266,8 @@ impl Space {
         let end = (va + len).align_up();
         while page < end {
             if self.pages.contains(&page.0) {
-                let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
+                // 共有しているフレームを 0 にすると、相手のページまで消える:先に自分だけのものに
+                let frame = self.make_private(page)?;
                 // SAFETY: このアドレス空間にマップされた 4KiB のフレーム
                 unsafe {
                     core::ptr::write_bytes(self.phys.frame_ptr(frame), 0, PAGE_SIZE as usize)
@@ -260,32 +281,93 @@ impl Space {
         if hole { Err(Errno::ENOMEM) } else { Ok(()) }
     }
 
-    /// 同じ中身・同じ権限のユーザー空間を `space` に作る(fork 用。今はすべてのページをすぐに写す。
-    /// コピーオンライトは後で)。
+    /// 同じ中身・同じ権限のユーザー空間を `space` に作る(fork 用)。コピーオンライト:
+    /// フレームは写さずに共有し(参照を 1 つ増やす)、書けるページは親子とも読み出し専用にして
+    /// `cow` に入れる。どちらかが書いたときに、そのページだけを写す
     fn fork(&mut self, space: Box<dyn AddressSpace>) -> Result<Space, Errno> {
         let mut child = Space::new(space, self.phys);
         child.brk = self.brk;
         child.mmap_next = self.mmap_next;
+        child.reserved = self.reserved.clone();
         let pages: Vec<u64> = self.pages.iter().copied().collect();
         for page in pages {
             let va = VirtAddr(page);
-            let (src, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
-            let dst = self.phys.alloc_frame().ok_or(Errno::ENOMEM)?;
-            // SAFETY: どちらもこのカーネルが持つ 4KiB のフレーム
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.phys.frame_ptr(src),
-                    self.phys.frame_ptr(dst),
-                    PAGE_SIZE as usize,
-                );
-            }
-            if child.space.map_page(va, dst, flags).is_err() {
-                self.phys.release_frame(dst);
+            let (frame, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
+            let writable = flags.write || self.cow.contains(&page);
+            let shared = MapFlags {
+                write: false,
+                ..flags
+            };
+            self.phys.add_ref(frame);
+            if child.space.map_page(va, frame, shared).is_err() {
+                self.phys.release_frame(frame);
                 return Err(Errno::ENOMEM);
             }
             child.pages.insert(page);
+            if writable {
+                child.cow.insert(page);
+                if flags.write {
+                    self.remap(va, frame, shared)?;
+                }
+                self.cow.insert(page);
+            }
         }
         Ok(child)
+    }
+
+    /// ユーザーが書こうとして権限のフォールトになった:コピーオンライトのページなら自分だけの
+    /// フレームにして書けるようにし、true(命令をやり直せばよい)。そうでなければ false(本当の誤り)
+    pub fn write_fault(&mut self, va: VirtAddr) -> bool {
+        let page = va.align_down();
+        self.cow.contains(&page.0) && self.make_private(page).is_ok()
+    }
+
+    /// `page` のフレームを、このアドレス空間だけのものにして返す。ほかと共有していれば写す。
+    /// コピーオンライトのページは、書けるようにする
+    fn make_private(&mut self, page: VirtAddr) -> Result<hal::addr::PhysAddr, Errno> {
+        let (frame, flags) = self.space.translate(page).ok_or(Errno::EFAULT)?;
+        let wanted = MapFlags {
+            write: flags.write || self.cow.contains(&page.0),
+            ..flags
+        };
+        let frame = if self.phys.ref_count(frame) > 1 {
+            let copy = self.phys.alloc_frame().ok_or(Errno::ENOMEM)?;
+            // SAFETY: どちらもこのカーネルが持つ 4KiB のフレーム
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.phys.frame_ptr(frame),
+                    self.phys.frame_ptr(copy),
+                    PAGE_SIZE as usize,
+                );
+            }
+            if let Err(e) = self.remap(page, copy, wanted) {
+                self.phys.release_frame(copy);
+                return Err(e);
+            }
+            self.phys.release_frame(frame); // 共有の相手の分は残る
+            copy
+        } else {
+            // もう自分しか使っていない:写さずに、権限だけ戻す
+            if wanted.write != flags.write {
+                self.remap(page, frame, wanted)?;
+            }
+            frame
+        };
+        self.cow.remove(&page.0);
+        Ok(frame)
+    }
+
+    /// マップをし直す(同じページに、別のフレームか別の権限で)。TLB は unmap_page が無効にする
+    fn remap(
+        &mut self,
+        page: VirtAddr,
+        frame: hal::addr::PhysAddr,
+        flags: MapFlags,
+    ) -> Result<(), Errno> {
+        self.space.unmap_page(page);
+        self.space
+            .map_page(page, frame, flags)
+            .map_err(|_| Errno::ENOMEM)
     }
 
     pub fn is_mapped(&self, va: VirtAddr) -> bool {
@@ -296,6 +378,10 @@ impl Space {
     fn page_slice(&mut self, va: VirtAddr, write: bool) -> Result<(*mut u8, usize), Errno> {
         if va.0 >= USER_END {
             return Err(Errno::EFAULT);
+        }
+        if write && self.cow.contains(&va.align_down().0) {
+            // カーネルがユーザーの代わりに書く:コピーオンライトのページは先に写す
+            self.make_private(va.align_down())?;
         }
         let (pa, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
         if !flags.user || (write && !flags.write) {
@@ -345,6 +431,17 @@ impl Space {
 
     /// プログラムの読み込み用:読み出し専用のページにも書ける。
     pub fn load(&mut self, va: VirtAddr, data: &[u8]) -> Result<(), Errno> {
+        // 読み出し専用でも書くので、共有しているフレームは先に自分だけのものに
+        let mut page = va.align_down();
+        while page < (va + data.len() as u64).align_up() {
+            if self.pages.contains(&page.0) {
+                let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
+                if self.phys.ref_count(frame) > 1 {
+                    self.make_private(page)?;
+                }
+            }
+            page = page + PAGE_SIZE;
+        }
         self.each_chunk(va, data.len(), false, |dst, done, n| {
             // SAFETY: dst は n バイト書けるフレームの中(カーネルの線形マップ経由)
             unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), dst, n) };
@@ -392,9 +489,12 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::vec::Vec;
 
-    /// 偽の物理メモリ。フレームは Box で確保し、番号を物理アドレスに見立てる。
+    /// 偽のフレーム:(中身, 参照の数)
+    type FakeFrame = (Box<[u8; 4096]>, usize);
+
+    /// 偽の物理メモリ。フレームは Box で確保し、番号を物理アドレスに見立てる。参照の数も数える
     pub struct FakePhys {
-        frames: crate::sync::SpinLock<BTreeMap<u64, Box<[u8; 4096]>>>,
+        frames: crate::sync::SpinLock<BTreeMap<u64, FakeFrame>>,
         next: core::sync::atomic::AtomicU64,
     }
 
@@ -415,17 +515,33 @@ pub(crate) mod tests {
             let pa = self
                 .next
                 .fetch_add(PAGE_SIZE, core::sync::atomic::Ordering::Relaxed);
-            self.frames.lock().insert(pa, Box::new([0; 4096]));
+            self.frames.lock().insert(pa, (Box::new([0; 4096]), 1));
             Some(PhysAddr(pa))
         }
         fn release_frame(&self, pa: PhysAddr) {
-            self.frames.lock().remove(&pa.0).expect("double free");
+            let mut frames = self.frames.lock();
+            let (_, refs) = frames.get_mut(&pa.0).expect("double free");
+            *refs -= 1;
+            if *refs == 0 {
+                frames.remove(&pa.0);
+            }
+        }
+        fn add_ref(&self, pa: PhysAddr) {
+            self.frames
+                .lock()
+                .get_mut(&pa.0)
+                .expect("allocated frame")
+                .1 += 1;
+        }
+        fn ref_count(&self, pa: PhysAddr) -> usize {
+            self.frames.lock().get(&pa.0).map_or(0, |f| f.1)
         }
         unsafe fn frame_ptr(&self, pa: PhysAddr) -> *mut u8 {
             self.frames
                 .lock()
                 .get_mut(&pa.0)
                 .expect("allocated frame")
+                .0
                 .as_mut_ptr()
         }
     }
@@ -600,6 +716,100 @@ pub(crate) mod tests {
         assert_eq!(phys.live_frames(), 3);
         drop(mem);
         assert_eq!(phys.live_frames(), 0);
+    }
+
+    const A: VirtAddr = VirtAddr(0x40_0000);
+
+    /// 書けるページ 2 枚と、読み出し専用のページ 1 枚(0x40_2000)を持つ親と、その fork
+    fn forked() -> (UserMemory, UserMemory, &'static FakePhys) {
+        let (mut parent, phys) = memory();
+        parent
+            .map_zeroed(A, 2 * PAGE_SIZE, MapFlags::USER_RW)
+            .unwrap();
+        parent
+            .map_zeroed(A + 2 * PAGE_SIZE, PAGE_SIZE, MapFlags::USER_RX)
+            .unwrap();
+        parent.copy_to_user(A, b"parent").unwrap();
+        parent.load(A + 2 * PAGE_SIZE, b"code").unwrap();
+        let child = parent.fork(Box::new(FakeSpace::default())).unwrap();
+        (parent, child, phys)
+    }
+
+    fn read(mem: &mut UserMemory, va: VirtAddr, n: usize) -> Vec<u8> {
+        let mut b = std::vec![0u8; n];
+        mem.copy_from_user(va, &mut b).unwrap();
+        b
+    }
+
+    #[test]
+    fn fork_shares_the_frames_instead_of_copying_them() {
+        // コピーオンライト:fork ではフレームを写さず、親と子で同じものを読む
+        let (mut parent, mut child, phys) = forked();
+        assert_eq!(phys.live_frames(), 3);
+        assert_eq!(read(&mut child, A, 6), b"parent");
+        assert_eq!(read(&mut child, A + 2 * PAGE_SIZE, 4), b"code");
+        assert_eq!(read(&mut parent, A, 6), b"parent");
+    }
+
+    #[test]
+    fn a_write_after_fork_copies_only_that_page() {
+        let (mut parent, mut child, phys) = forked();
+        // カーネルが書く(copy_to_user)ときも、先に写す
+        child.copy_to_user(A + 1, b"CHILD").unwrap();
+        assert_eq!(phys.live_frames(), 4);
+        assert_eq!(read(&mut child, A, 6), b"pCHILD");
+        assert_eq!(read(&mut parent, A, 6), b"parent");
+        // ユーザーが書いて権限のフォールトになった:写して書けるようにする(命令はやり直す)
+        assert!(parent.write_fault(A + PAGE_SIZE + 8));
+        assert_eq!(phys.live_frames(), 5);
+        parent.copy_to_user(A + PAGE_SIZE, b"p2").unwrap();
+        assert_eq!(read(&mut child, A + PAGE_SIZE, 2), [0, 0]);
+    }
+
+    #[test]
+    fn the_last_user_of_a_shared_frame_just_gets_write_access_back() {
+        let (mut parent, child, phys) = forked();
+        drop(child);
+        assert_eq!(phys.live_frames(), 3);
+        // もう 1 人しか使っていない:写さずに、書けるように戻す
+        assert!(parent.write_fault(A));
+        assert_eq!(phys.live_frames(), 3);
+        parent.copy_to_user(A, b"P").unwrap();
+        assert_eq!(read(&mut parent, A, 6), b"Parent");
+    }
+
+    #[test]
+    fn faults_that_are_not_copy_on_write_are_real_faults() {
+        let (mut parent, _child, _) = forked();
+        // 読み出し専用のページと、マップされていないページへの書き込みは、本当の誤り(SIGSEGV)
+        assert!(!parent.write_fault(A + 2 * PAGE_SIZE));
+        assert!(!parent.write_fault(VirtAddr(0x90_0000)));
+        assert_eq!(
+            parent.copy_to_user(A + 2 * PAGE_SIZE, b"x"),
+            Err(Errno::EFAULT)
+        );
+    }
+
+    #[test]
+    fn making_a_shared_page_writable_keeps_it_copy_on_write() {
+        // fork のあと mprotect で書けるようにしても、相手のページは変わらない
+        let (mut parent, mut child, _) = forked();
+        let code = A + 2 * PAGE_SIZE;
+        child.protect(code, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        child.copy_to_user(code, b"edit").unwrap();
+        assert_eq!(read(&mut parent, code, 4), b"code");
+        assert_eq!(read(&mut child, code, 4), b"edit");
+        // 書けないようにした COW のページは、もう書けない
+        parent.protect(A, PAGE_SIZE, MapFlags::USER_R).unwrap();
+        assert!(!parent.write_fault(A));
+    }
+
+    #[test]
+    fn discarding_a_shared_page_does_not_touch_the_other_process() {
+        let (mut parent, mut child, _) = forked();
+        child.discard(A, PAGE_SIZE).unwrap();
+        assert_eq!(read(&mut child, A, 6), [0; 6]);
+        assert_eq!(read(&mut parent, A, 6), b"parent");
     }
 
     #[test]

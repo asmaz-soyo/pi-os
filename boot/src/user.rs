@@ -38,6 +38,14 @@ impl PhysMemory for KernelPhys {
         kernel::mm::release_frame(pa).expect("frame was allocated");
     }
 
+    fn add_ref(&self, pa: PhysAddr) {
+        kernel::mm::add_ref(pa).expect("frame was allocated");
+    }
+
+    fn ref_count(&self, pa: PhysAddr) -> usize {
+        kernel::mm::ref_count(pa)
+    }
+
     unsafe fn frame_ptr(&self, pa: PhysAddr) -> *mut u8 {
         phys_to_virt(pa).0 as *mut u8
     }
@@ -250,6 +258,14 @@ pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
             }
         }
         _ => {
+            // コピーオンライトのページに書いた:自分だけのページにして、同じ命令からやり直す
+            if arch_aarch64::esr::is_user_write_permission_fault(frame.esr) {
+                let pid = kernel::sched::current();
+                let va = hal::addr::VirtAddr(frame.far);
+                if PROCESSES.with(pid, |p| p.mem.write_fault(va)) == Some(true) {
+                    return;
+                }
+            }
             kernel::println!(
                 "[pi-os] user fault: {} at pc {:#x}, address {:#x}",
                 Esr(frame.esr),
