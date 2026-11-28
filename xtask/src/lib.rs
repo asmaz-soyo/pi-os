@@ -602,6 +602,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("flock", &[]),
     ("vfork", &[]),
     ("cntvct", &[]),
+    ("segv_thread", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["expr", "6", "*", "7"]),
@@ -634,7 +635,7 @@ pub fn compat_script(cases: &[(&str, &[&str])]) -> String {
     out
 }
 
-/// Pi-OS の出力を、ケースごとの (出力, 終了コード) に分ける
+/// Pi-OS の出力を、ケースごとの (出力, 終了コード) に分ける。`[pi-os] ` で始まる行(カーネルの報告)は除く
 pub fn split_compat_output(raw: &str) -> Vec<(String, Option<i32>)> {
     let text = raw.replace('\r', "");
     let mut cases = Vec::new();
@@ -649,6 +650,8 @@ pub fn split_compat_output(raw: &str) -> Vec<(String, Option<i32>)> {
             if let Some(out) = current.take() {
                 cases.push((out, code.trim().parse().ok()));
             }
+        } else if line.starts_with("[pi-os] ") {
+            // カーネルの報告(Linux ならカーネルのログに行く)。プログラムの出力ではない
         } else if let Some(out) = current.as_mut() {
             out.push_str(line);
             out.push('\n');

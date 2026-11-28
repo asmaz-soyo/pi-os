@@ -129,9 +129,8 @@ impl Drop for UserSpace {
     }
 }
 
-const SIGSEGV: i32 = 11;
 /// ユーザーのフォールトで終わったときの終了ステータス(128 + SIGSEGV)
-pub const STATUS_SEGV: i32 = 128 + SIGSEGV;
+pub const STATUS_SEGV: i32 = 128 + kernel::signal::SIGSEGV as i32;
 
 /// 今のスレッドを終える(グループの最初のスレッドならゾンビにして)、タスクを終える。
 fn finish(status: ExitStatus) -> ! {
@@ -257,7 +256,9 @@ pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
                 frame.elr,
                 frame.far
             );
-            finish(ExitStatus::Signal(SIGSEGV))
+            // Linux と同じく、致命的な例外はスレッドのグループ全体を終わらせる
+            // (1 スレッドだけ終わると、残りのスレッドが待ち続けて固まる)
+            terminate(kernel::sched::current(), kernel::signal::SIGSEGV)
         }
     }
 }

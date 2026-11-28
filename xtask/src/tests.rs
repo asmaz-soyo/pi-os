@@ -393,6 +393,16 @@ fn compat_output_is_split_into_cases() {
 }
 
 #[test]
+fn kernel_messages_are_not_part_of_a_programs_output() {
+    // カーネルが UART に出す報告(Linux ならカーネルのログに行くもの)は比べない
+    let out = "@@case 0\r\n[pi-os] user fault: data abort\r\nsignaled: 1\r\n@@exit 0\r\n";
+    assert_eq!(
+        split_compat_output(out),
+        vec![(String::from("signaled: 1\n"), Some(0))]
+    );
+}
+
+#[test]
 fn disk_get_copies_a_file_out_of_the_virt_disk() {
     let task = parse(&["disk-get", "/eth0.pcap", "target/eth0.pcap"]).unwrap();
     assert_eq!(
