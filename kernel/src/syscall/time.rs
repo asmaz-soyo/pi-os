@@ -1,7 +1,7 @@
 //! 待つ・時間に関するシステムコール(nanosleep、timerfd、epoll)。
 
 use crate::Errno;
-use crate::fs::epoll::{EPOLLIN, EPOLLOUT, Epoll};
+use crate::fs::epoll::{EPOLLIN, EPOLLOUT, Epoll, Interest};
 use crate::fs::timerfd::TimerFd;
 use crate::fs::vfs::{O_RDWR, OpenFile};
 use crate::process::Process;
@@ -172,11 +172,11 @@ pub fn epoll_ctl(p: &mut Process, epfd: u64, op: u64, fd: u64, event: u64) -> Re
             if interest.contains_key(&fd) {
                 return Err(Errno::EEXIST);
             }
-            interest.insert(fd, ev);
+            interest.insert(fd, Interest::new(ev.0, ev.1));
         }
         EPOLL_CTL_MOD => {
             let ev = read_event(p)?;
-            *e.interest.lock().get_mut(&fd).ok_or(Errno::ENOENT)? = ev;
+            *e.interest.lock().get_mut(&fd).ok_or(Errno::ENOENT)? = Interest::new(ev.0, ev.1);
         }
         EPOLL_CTL_DEL => {
             e.interest.lock().remove(&fd).ok_or(Errno::ENOENT)?;
@@ -207,20 +207,28 @@ pub fn epoll_pwait(
     loop {
         // 登録してから見る(見たあと、眠る前に読めるようになっても、起こしてもらえる)
         let reg = crate::wait::register_poll();
+        // 見る前の出来事の回数(見ている間に起きた出来事は、次に見るときに分かる)
+        let now = crate::wait::poll_events();
         let mut wake_at = deadline;
-        let interest: Vec<(u64, (u32, u64))> =
-            e.interest.lock().iter().map(|(k, v)| (*k, *v)).collect();
+        let fds: Vec<u64> = e.interest.lock().keys().copied().collect();
         let mut out = Vec::new();
-        for (fd, (want, data)) in interest {
+        for fd in fds {
             let Ok(f) = p.fds.get(fd) else { continue };
             wake_at = crate::wait::earliest(wake_at, f.file.next_event_at());
-            let mut got = 0;
+            let Some(want) = e.interest.lock().get(&fd).map(|i| i.events) else {
+                continue;
+            };
+            let mut ready = 0;
             if want & EPOLLIN != 0 && f.file.poll_readable() {
-                got |= EPOLLIN;
+                ready |= EPOLLIN;
             }
-            if want & EPOLLOUT != 0 {
-                got |= EPOLLOUT;
+            if want & EPOLLOUT != 0 && f.file.poll_writable() {
+                ready |= EPOLLOUT;
             }
+            let (got, data) = match e.interest.lock().get_mut(&fd) {
+                Some(i) => (i.report(ready, now), i.data),
+                None => continue,
+            };
             if got != 0 {
                 out.extend_from_slice(&got.to_le_bytes());
                 out.extend_from_slice(&[0u8; 4]);

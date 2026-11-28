@@ -149,3 +149,89 @@ fn epoll_ctl_errors_and_removal() {
         "not an epoll fd"
     );
 }
+
+const EPOLLOUT: u32 = 4;
+const EPOLLET: u32 = 1 << 31;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLL_CTL_MOD: u64 = 3;
+
+/// 非ブロッキングのパイプ(読む側, 書く側)
+fn nb_pipe(p: &mut crate::process::Process) -> (u64, u64) {
+    assert_eq!(call(p, nr::PIPE2, [SCRATCH + 0x800, 0o4000, 0, 0, 0, 0]), 0);
+    let b = get(p, SCRATCH + 0x800, 8);
+    (
+        u32::from_le_bytes(b[..4].try_into().unwrap()) as u64,
+        u32::from_le_bytes(b[4..].try_into().unwrap()) as u64,
+    )
+}
+
+fn watch(p: &mut crate::process::Process, ep: u64, op: u64, fd: u64, events: u32) {
+    put(p, SCRATCH, &event(events, fd));
+    assert_eq!(call(p, nr::EPOLL_CTL, [ep, op, fd, SCRATCH, 0, 0]), 0);
+}
+
+/// 待たずに見て、(準備のできた数, 最初の出来事)
+fn ready(p: &mut crate::process::Process, ep: u64) -> (u64, u32) {
+    let n = call(p, nr::EPOLL_PWAIT, [ep, SCRATCH + 0x100, 4, 0, 0, 0]);
+    let first = u32::from_le_bytes(get(p, SCRATCH + 0x100, 4).try_into().unwrap());
+    (n, if n > 0 { first } else { 0 })
+}
+
+fn write_some(p: &mut crate::process::Process, fd: u64, n: u64) -> u64 {
+    call(p, nr::WRITE, [fd, SCRATCH + 0x1000, n, 0, 0, 0])
+}
+
+#[test]
+fn level_triggered_epoll_reports_until_drained_and_epollout_only_with_room() {
+    let (mut p, _) = process();
+    let ep = call(&mut p, nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let (r, w) = nb_pipe(&mut p);
+    watch(&mut p, ep, EPOLL_CTL_ADD, r, EPOLLIN);
+    watch(&mut p, ep, EPOLL_CTL_ADD, w, EPOLLOUT);
+    // 書く側は空きがあるので書ける。読む側はまだ何もない
+    assert_eq!(ready(&mut p, ep), (1, EPOLLOUT));
+    write_some(&mut p, w, 3);
+    assert_eq!(ready(&mut p, ep).0, 2);
+    assert_eq!(ready(&mut p, ep).0, 2, "読むまで何度でも");
+    call(&mut p, nr::READ, [r, SCRATCH + 0x2000, 8, 0, 0, 0]);
+    // いっぱいにすると、書く側は書けない(EPOLLOUT を知らせない)
+    while (write_some(&mut p, w, 4096) as i64) > 0 {}
+    assert_eq!(ready(&mut p, ep), (1, EPOLLIN));
+}
+
+#[test]
+fn edge_triggered_epoll_reports_each_change_once() {
+    let (mut p, _) = process();
+    let ep = call(&mut p, nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let (r, w) = nb_pipe(&mut p);
+    watch(&mut p, ep, EPOLL_CTL_ADD, r, EPOLLIN | EPOLLET);
+    watch(&mut p, ep, EPOLL_CTL_ADD, w, EPOLLOUT | EPOLLET);
+    // 登録したときに書ける:1 度だけ知らせる
+    assert_eq!(ready(&mut p, ep), (1, EPOLLOUT));
+    assert_eq!(ready(&mut p, ep), (0, 0), "何も変わっていない");
+    // 書くと、読む側に新しい出来事(書く側も出来事を見る:Linux と同じく EPOLLOUT も知らせる)
+    write_some(&mut p, w, 3);
+    let (n, _) = ready(&mut p, ep);
+    assert!(n >= 1);
+    assert_eq!(
+        ready(&mut p, ep),
+        (0, 0),
+        "読み切らなくても、もう知らせない"
+    );
+    write_some(&mut p, w, 3);
+    assert!(ready(&mut p, ep).0 >= 1, "また書かれた");
+}
+
+#[test]
+fn oneshot_epoll_reports_once_until_rearmed() {
+    let (mut p, _) = process();
+    let ep = call(&mut p, nr::EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let (r, w) = nb_pipe(&mut p);
+    watch(&mut p, ep, EPOLL_CTL_ADD, r, EPOLLIN | EPOLLONESHOT);
+    write_some(&mut p, w, 1);
+    assert_eq!(ready(&mut p, ep), (1, EPOLLIN));
+    write_some(&mut p, w, 1);
+    assert_eq!(ready(&mut p, ep), (0, 0), "知らせたあとは止まる");
+    watch(&mut p, ep, EPOLL_CTL_MOD, r, EPOLLIN | EPOLLONESHOT);
+    assert_eq!(ready(&mut p, ep), (1, EPOLLIN), "MOD で、また知らせる");
+}

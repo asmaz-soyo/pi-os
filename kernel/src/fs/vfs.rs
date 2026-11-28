@@ -134,6 +134,11 @@ pub trait File: Send + Sync {
         true
     }
 
+    /// 今書いても待たずに済むか(poll の POLLOUT、epoll の EPOLLOUT)。普通のファイルは常に書ける
+    fn poll_writable(&self) -> bool {
+        true
+    }
+
     /// 待ち行列で起こされずに、時間で読めるようになる時刻(timerfd の満了など)。
     /// poll / select / epoll は、この時刻までに目を覚まして見直す
     fn next_event_at(&self) -> Option<u64> {

@@ -159,6 +159,11 @@ impl File for ReadEnd {
         let s = self.0.state.lock();
         !s.buf.is_empty() || s.writers == 0
     }
+
+    /// 読む側には書けない
+    fn poll_writable(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for ReadEnd {
@@ -171,6 +176,17 @@ impl Drop for ReadEnd {
 impl File for WriteEnd {
     fn stat(&self) -> Stat {
         stat()
+    }
+
+    /// 書く側からは読めない
+    fn poll_readable(&self) -> bool {
+        false
+    }
+
+    /// 空きがあるか、読む側がもういない(書くとすぐ EPIPE)
+    fn poll_writable(&self) -> bool {
+        let s = self.0.state.lock();
+        s.buf.len() < CAPACITY || s.readers == 0
     }
 
     fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {

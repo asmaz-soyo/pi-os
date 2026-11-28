@@ -112,6 +112,11 @@ impl File for EventFd {
         *self.count.lock() > 0
     }
 
+    /// 1 を足してもあふれない(上限は u64::MAX - 1)
+    fn poll_writable(&self) -> bool {
+        *self.count.lock() < u64::MAX - 1
+    }
+
     fn is_read_only(&self) -> bool {
         false
     }

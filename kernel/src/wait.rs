@@ -29,6 +29,15 @@ pub struct WaitQueue {
 /// poll / select / epoll が待つ列。ほかのどの待ち行列が起こされても、これも起こされる
 pub static POLL_WQ: WaitQueue = WaitQueue::new();
 
+/// POLL_WQ が起こされた回数。epoll のエッジトリガ(EPOLLET)が「前に知らせてから、何か
+/// 起きたか」を見分けるのに使う(どのファイルの出来事かは区別しない)
+static POLL_EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// これまでに POLL_WQ が起こされた回数
+pub fn poll_events() -> u64 {
+    POLL_EVENTS.load(core::sync::atomic::Ordering::SeqCst)
+}
+
 impl Default for WaitQueue {
     fn default() -> Self {
         Self::new()
@@ -46,6 +55,9 @@ impl WaitQueue {
     /// 割り込みの中ではヒープを使えないので、列を取り出して捨てず(解放になる)、
     /// 中身だけ空にして入れ物は残す。ロックの順番は「待ち行列 → スケジューラ」
     pub fn wake_all(&self) {
+        if core::ptr::eq(self, &POLL_WQ) {
+            POLL_EVENTS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
         for tid in self.waiters.lock_irqsave().drain(..) {
             sched::wake(tid);
         }

@@ -206,6 +206,10 @@ impl Stream {
         self.rx.lock().as_ref().is_none_or(|rx| rx.poll_readable())
     }
 
+    fn poll_writable(&self) -> bool {
+        self.tx.lock().as_ref().is_none_or(|tx| tx.poll_writable())
+    }
+
     fn shutdown(&self, how: Shutdown) {
         if how != Shutdown::Write {
             self.rx.lock().take();
@@ -465,6 +469,10 @@ impl File for UnixSocket {
         }
     }
 
+    fn poll_writable(&self) -> bool {
+        self.stream().is_ok_and(|s| s.poll_writable())
+    }
+
     fn as_socket(&self) -> Option<&dyn Socket> {
         Some(self)
     }
@@ -565,6 +573,12 @@ impl Packets {
     fn readable(&self) -> bool {
         let s = self.state.lock();
         !s.msgs.is_empty() || !s.writer
+    }
+
+    /// 少なくとも 1 バイトのメッセージを入れられるか、読む側がもういない(EPIPE)
+    fn writable(&self) -> bool {
+        let s = self.state.lock();
+        s.bytes < PACKET_CAPACITY || !s.reader
     }
 }
 
@@ -675,6 +689,10 @@ impl File for SeqPacket {
 
     fn poll_readable(&self) -> bool {
         self.rx.readable()
+    }
+
+    fn poll_writable(&self) -> bool {
+        self.tx.writable()
     }
 
     fn as_socket(&self) -> Option<&dyn Socket> {

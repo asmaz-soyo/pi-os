@@ -134,7 +134,8 @@ pub fn ppoll(p: &mut Process, fds: u64, nfds: u64, ts: u64) -> Result<u64, Errno
                 match readable(p, fd as u64) {
                     None => POLLNVAL,
                     Some(r) => {
-                        let mut rev = events & POLLOUT;
+                        let writable = p.fds.get(fd as u64).is_ok_and(|f| f.file.poll_writable());
+                        let mut rev = if writable { events & POLLOUT } else { 0 };
                         if r && events & POLLIN != 0 {
                             rev |= POLLIN;
                         }
