@@ -224,9 +224,17 @@ pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
                     sp,
                     tls,
                     set_tid,
+                    vfork,
                 } => {
                     frame.x[0] = match start_child(*child, frame, sp, tls, set_tid) {
-                        Ok(pid) => pid,
+                        Ok(pid) => {
+                            // vfork:子は親のメモリ(スタックも)を使っているので、子が execve するか
+                            // 終わるまで親は待つ。子を作れなかったときは、印はもう捨てられている
+                            if let Some(v) = vfork {
+                                v.wait();
+                            }
+                            pid
+                        }
                         Err(e) => e.as_syscall_return(),
                     }
                 }

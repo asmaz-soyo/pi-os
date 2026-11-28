@@ -539,7 +539,8 @@ fn tar(files: &[(String, Vec<u8>)], links: &[(String, String)]) -> Vec<u8> {
         assert!(name.len() < 100, "path too long for ustar: {name}");
         let mut h = [0u8; 512];
         h[..name.len()].copy_from_slice(name.as_bytes());
-        let mode = if name.starts_with("bin/") {
+        // プログラムと、動的リンカ(単独でも動かせる。引数なしだと musl のバージョンを出す)は実行できる
+        let mode = if name.starts_with("bin/") || name.starts_with("lib/ld-musl-") {
             "0000755"
         } else {
             "0000644"

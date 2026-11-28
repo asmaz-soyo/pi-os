@@ -88,6 +88,51 @@ pub struct Process {
     pub umask: u32,
     /// 資源の上限(スレッドで共有する。fork は写す)
     pub rlimits: Arc<SpinLock<crate::rlimit::Limits>>,
+    /// vfork の子なら、親が待っている印。execve でメモリが替わるか、終わって捨てられると親を起こす
+    pub vfork_release: Option<VforkRelease>,
+}
+
+/// vfork(clone の CLONE_VFORK)の親が、子がメモリを使い終わるまで待つための印
+pub struct Vfork {
+    done: core::sync::atomic::AtomicBool,
+    wq: crate::wait::WaitQueue,
+}
+
+impl Vfork {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: core::sync::atomic::AtomicBool::new(false),
+            wq: crate::wait::WaitQueue::new(),
+        })
+    }
+
+    /// 子がもう execve したか、終わったか
+    pub fn is_done(&self) -> bool {
+        self.done.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 子が execve するか終わるまで待つ。Linux と同じく、シグナルでは中断しない
+    pub fn wait(&self) {
+        crate::wait::wait_event(&[&self.wq], None, || self.is_done().then_some(()));
+    }
+}
+
+/// vfork の子が持つ。捨てると(execve で新しいメモリに替えたとき、終わったとき)親を起こす
+pub struct VforkRelease(Arc<Vfork>);
+
+impl VforkRelease {
+    pub fn new(v: Arc<Vfork>) -> Self {
+        Self(v)
+    }
+}
+
+impl Drop for VforkRelease {
+    fn drop(&mut self) {
+        self.0
+            .done
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        self.0.wq.wake_all();
+    }
 }
 
 impl Process {
@@ -122,6 +167,7 @@ impl Process {
             rt_priority: 0,
             umask: 0o022,
             rlimits: Arc::new(SpinLock::new(crate::rlimit::Limits::default())),
+            vfork_release: None,
         }
     }
 
@@ -157,6 +203,7 @@ impl Process {
             rt_priority: self.rt_priority,
             umask: self.umask,
             rlimits: self.rlimits.clone(),
+            vfork_release: None,
         }
     }
 
@@ -164,7 +211,18 @@ impl Process {
     pub fn fork(&mut self) -> Result<Process, crate::Errno> {
         let space = (self.new_space)()?;
         let mem = self.mem.fork(space)?;
-        Ok(Process {
+        Ok(self.child_with(mem))
+    }
+
+    /// vfork の子(clone の CLONE_VM):メモリを写さずに共有する。ほかは fork と同じく写す。
+    /// 子は execve か _exit しかしない約束で、そのあいだ親は待つ(CLONE_VFORK)
+    pub fn vfork_child(&self) -> Process {
+        self.child_with(self.mem.share())
+    }
+
+    /// 子のプロセス(fork と vfork):メモリは `mem`、ほかは自分の写し
+    fn child_with(&self, mem: UserMemory) -> Process {
+        Process {
             pid: 0,
             tgid: 0, // 新しいグループ(番号が決まったら、それと同じにする)
             clear_child_tid: 0,
@@ -186,7 +244,8 @@ impl Process {
             rt_priority: self.rt_priority,
             umask: self.umask,
             rlimits: Arc::new(SpinLock::new(self.rlimits.lock().clone())),
-        })
+            vfork_release: None,
+        }
     }
 }
 

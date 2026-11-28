@@ -296,6 +296,82 @@ fn clone_with_a_new_stack_starts_the_child_on_it() {
     }
 }
 
+/// clone(CLONE_VM | CLONE_VFORK | SIGCHLD) の子と、親が待つための印
+fn vfork(
+    p: &mut crate::process::Process,
+) -> (
+    crate::process::Process,
+    Option<alloc::sync::Arc<crate::process::Vfork>>,
+) {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_VFORK: u64 = 0x4000;
+    match dispatch(
+        p,
+        nr::CLONE,
+        [CLONE_VM | CLONE_VFORK | SIGCHLD, 0x7000_0000, 0, 0, 0, 0],
+    ) {
+        Action::Fork { child, vfork, .. } => (*child, vfork),
+        other => panic!("expected fork, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_vfork_child_shares_the_memory_instead_of_copying_it() {
+    // uv(36MB)のような大きなプログラムが posix_spawn で子を作るとき、メモリを写すと足りなくなる。
+    // vfork の子は親のメモリをそのまま使う(子の書いたものは親にも見える。Linux と同じ)
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, b"parent");
+    let (mut child, done) = vfork(&mut p);
+    assert_eq!(get(&mut child, SCRATCH, 6), b"parent");
+    put(&mut child, SCRATCH, b"child!");
+    assert_eq!(get(&mut p, SCRATCH, 6), b"child!");
+    // ファイルの表は fork と同じく写す(子が閉じても親は開いたまま)
+    assert_eq!(call(&mut child, nr::CLOSE, [1, 0, 0, 0, 0, 0]), 0);
+    assert!(p.fds.get(1).is_ok());
+    assert!(!done.expect("CLONE_VFORK makes the parent wait").is_done());
+}
+
+#[test]
+fn the_vfork_parent_may_go_on_when_the_child_execs_or_exits() {
+    let (mut p, _) = process();
+    // 子が execve すると、子は新しいメモリに移るので、親は続きを動かしてよい
+    let (mut child, done) = vfork(&mut p);
+    let done = done.unwrap();
+    assert!(matches!(
+        exec(&mut child, b"/bin/tiny", &[b"tiny"]),
+        Action::Exec { .. }
+    ));
+    assert!(done.is_done());
+    put(&mut p, SCRATCH, b"still mine");
+    assert_eq!(get(&mut p, SCRATCH, 10), b"still mine");
+    // 子が(exec せずに)終わっても
+    let (child, done) = vfork(&mut p);
+    let done = done.unwrap();
+    assert!(!done.is_done());
+    drop(child);
+    assert!(done.is_done());
+}
+
+#[test]
+fn clone_vm_without_vfork_shares_memory_and_does_not_wait() {
+    const CLONE_VM: u64 = 0x100;
+    let (mut p, _) = process();
+    match dispatch(
+        &mut p,
+        nr::CLONE,
+        [CLONE_VM | SIGCHLD, 0x7000_0000, 0, 0, 0, 0],
+    ) {
+        Action::Fork {
+            mut child, vfork, ..
+        } => {
+            assert!(vfork.is_none());
+            put(&mut child, SCRATCH, b"shared");
+            assert_eq!(get(&mut p, SCRATCH, 6), b"shared");
+        }
+        other => panic!("expected fork, got {other:?}"),
+    }
+}
+
 /// musl の pthread_create が clone に渡すフラグ
 const THREAD_FLAGS: u64 = 0x100 // CLONE_VM
     | 0x200 // CLONE_FS
@@ -331,12 +407,14 @@ fn clone_with_thread_flags_makes_a_thread_that_shares_memory_and_files() {
         sp,
         tls,
         set_tid,
+        vfork,
     } = action
     else {
         panic!("expected a new task, got {action:?}");
     };
     assert_eq!(sp, Some(0x7000_0000));
     assert_eq!(tls, Some(0x7100_0000), "CLONE_SETTLS");
+    assert!(vfork.is_none(), "a thread does not make the parent wait");
     // 番号はまだ決まっていない。決まったら parent_tid に書く(同じメモリ)
     assert_eq!(set_tid, Some(SCRATCH + 0x10));
     assert_eq!(child.tgid, 50, "同じスレッドのグループ");

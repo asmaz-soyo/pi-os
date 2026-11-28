@@ -149,6 +149,8 @@ pub enum Action {
         tls: Option<u64>,
         /// 子の番号が決まったら、子のメモリのここに書く(CLONE_PARENT_SETTID / CLONE_CHILD_SETTID)
         set_tid: Option<u64>,
+        /// vfork:子を動かし始めたら、子が execve するか終わるまで親を待たせる(CLONE_VFORK)
+        vfork: Option<alloc::sync::Arc<crate::process::Vfork>>,
     },
     /// スレッドのグループ全体を終える(exit_group)
     ExitGroup(i32),

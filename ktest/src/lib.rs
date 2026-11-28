@@ -300,6 +300,15 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn the_musl_dynamic_loader_runs_on_its_own_and_tells_its_version() {
+            // uv は、動的リンカを引数なしで動かして標準エラー出力の「Version 1.2.x」を読み、
+            // libc が musl だと知る(Alpine などと同じく、動的リンカは実行できるファイル)
+            let script = b"/lib/ld-musl-aarch64.so.1 2>&1 >/dev/null | grep -q '^Version 1\\.2'";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn proc_self_exe_is_the_running_program() {
             // ls は BusyBox のアプレット(/bin/ls → /bin/busybox)なので、ls が見る自分の
             // /proc/self/exe は /bin/busybox を指す(readlink のアプレットは入れていない)。

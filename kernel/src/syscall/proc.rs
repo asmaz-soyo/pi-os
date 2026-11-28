@@ -41,13 +41,14 @@ const THREAD_ALLOWED: u64 = CLONE_VM
     | CLONE_DETACHED
     | CLONE_CHILD_SETTID;
 
-/// clone(flags, newsp, …)。今は fork と vfork の形だけ(スレッドはまだ)。
+/// clone(flags, newsp, …)。fork、vfork、スレッド。
 /// `newsp` が 0 でなければ、子はそのスタックで動き出す。
 /// clone(flags, newsp, parent_tid, tls, child_tid)(aarch64 の引数の順)
 ///
 /// - CLONE_THREAD があればスレッド(メモリと fd の表を共有する。musl の pthread_create)
-/// - なければ fork。vfork(CLONE_VM | CLONE_VFORK)も、メモリを写す fork として扱う
-///   (vfork の子は exec か _exit しかしない約束なので、写しても結果は同じ)
+/// - CLONE_VM があれば vfork の子(メモリを共有し、fd の表などは写す。musl の posix_spawn)
+/// - どちらもなければ fork(メモリを写す)
+/// - CLONE_VFORK があれば、子が execve するか終わるまで親を待たせる
 pub fn clone(p: &mut Process, flags: u64, newsp: u64, ptid: u64, tls: u64, ctid: u64) -> Action {
     let fail = |e: Errno| Action::Return(e.as_syscall_return());
     let sp = (newsp != 0).then_some(newsp);
@@ -71,19 +72,33 @@ pub fn clone(p: &mut Process, flags: u64, newsp: u64, ptid: u64, tls: u64, ctid:
             sp,
             tls: (flags & CLONE_SETTLS != 0).then_some(tls),
             set_tid,
+            vfork: None,
         };
     }
     if flags & !(CSIGNAL | CLONE_VM | CLONE_VFORK) != 0 {
         return fail(Errno::EINVAL);
     }
-    match p.fork() {
-        Ok(child) => Action::Fork {
-            child: Box::new(child),
-            sp,
-            tls: None,
-            set_tid: None,
-        },
-        Err(e) => fail(e),
+    // CLONE_VM なら、メモリを写さずに共有する(vfork。大きなプログラムでも写すメモリが要らない)
+    let mut child = if flags & CLONE_VM != 0 {
+        p.vfork_child()
+    } else {
+        match p.fork() {
+            Ok(child) => child,
+            Err(e) => return fail(e),
+        }
+    };
+    // CLONE_VFORK なら、子が execve するか終わるまで親を待たせる
+    let vfork = (flags & CLONE_VFORK != 0).then(|| {
+        let v = crate::process::Vfork::new();
+        child.vfork_release = Some(crate::process::VforkRelease::new(v.clone()));
+        v
+    });
+    Action::Fork {
+        child: Box::new(child),
+        sp,
+        tls: None,
+        set_tid: None,
+        vfork,
     }
 }
 
@@ -179,6 +194,8 @@ fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, 
         random,
     )?;
     p.mem = mem;
+    // vfork の子なら、もう親のメモリを使わないので、親を起こす
+    p.vfork_release = None;
     p.fds.close_on_exec();
     // ハンドラは新しいプログラムにないので既定に戻す(ほかのスレッドとは、もう共有しない)
     let mut actions = p.sig_actions.lock().clone();
