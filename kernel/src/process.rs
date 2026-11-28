@@ -570,6 +570,8 @@ impl ProcessTable {
         if tgid == pid {
             self.jobs.lock().remove(&pid);
         }
+        // pidfd で終わるのを待っている人(poll / epoll)を起こす
+        crate::wait::POLL_WQ.wake_all();
         // exit_group で、終わり方はもう残してある
         if tgid == pid && !self.zombies.lock().contains_key(&pid) {
             self.add_zombie(pid, ppid, status);

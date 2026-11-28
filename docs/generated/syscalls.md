@@ -122,6 +122,7 @@
 | 278 | `getrandom` | 3 |
 | 285 | `copy_file_range` | 6 |
 | 291 | `statx` | 5 |
+| 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 118 個
+合計 119 個

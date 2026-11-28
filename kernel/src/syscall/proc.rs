@@ -290,3 +290,24 @@ pub fn getsid(p: &mut Process, pid: u64) -> Result<u64, Errno> {
 pub fn setsid(p: &mut Process) -> Result<u64, Errno> {
     Ok(PROCESSES.setsid(p.tgid)? as u64)
 }
+
+/// pidfd_open(pid, flags):プロセス `pid` を指す fd を作る。いつも close-on-exec
+pub fn pidfd_open(p: &mut Process, pid: u64, flags: u64) -> Result<u64, Errno> {
+    const PIDFD_NONBLOCK: u64 = 0o4000; // O_NONBLOCK と同じ
+    let pid = pid as i32;
+    if flags & !PIDFD_NONBLOCK != 0 || pid <= 0 {
+        return Err(Errno::EINVAL);
+    }
+    let pid = pid as crate::process::Pid;
+    match PROCESSES.group_of(pid) {
+        None => return Err(Errno::ESRCH),
+        // スレッドの番号は指せない(プロセスの最初のスレッドだけ)
+        Some(tgid) if tgid != pid => return Err(Errno::EINVAL),
+        Some(_) => {}
+    }
+    let file = alloc::sync::Arc::new(crate::fs::pidfd::PidFd::new(pid));
+    let status = crate::fs::vfs::O_RDWR | flags as u32;
+    let fd = p.fds.insert(crate::fs::vfs::OpenFile::new(file, status))?;
+    p.fds.set_cloexec(fd as u64, true)?;
+    Ok(fd as u64)
+}

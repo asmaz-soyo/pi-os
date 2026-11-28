@@ -9,6 +9,7 @@ pub mod flock;
 pub mod initramfs;
 pub mod jbd;
 pub mod pages;
+pub mod pidfd;
 pub mod pipe;
 pub mod procfs;
 pub mod tar;

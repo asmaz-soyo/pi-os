@@ -136,6 +136,7 @@ pub mod nr {
     pub const GETRANDOM: u64 = 278;
     pub const COPY_FILE_RANGE: u64 = 285;
     pub const STATX: u64 = 291;
+    pub const PIDFD_OPEN: u64 = 434;
     pub const OPENAT2: u64 = 437;
 }
 
@@ -395,6 +396,7 @@ table! {
     nr::GETRANDOM, "getrandom", 3 => |p, a| result(misc::getrandom(p, a[0], a[1]));
     nr::COPY_FILE_RANGE, "copy_file_range", 6 => |p, a| result(fs::copy_file_range(p, a));
     nr::STATX, "statx", 5 => |p, a| result(fs::statx(p, a[0], a[1], a[2], a[3], a[4]));
+    nr::PIDFD_OPEN, "pidfd_open", 2 => |p, a| result(proc::pidfd_open(p, a[0], a[1]));
     nr::OPENAT2, "openat2", 4 => |p, a| result(fs::openat2(p, a[0], a[1], a[2], a[3]));
 }
 
