@@ -189,11 +189,12 @@ fn flusher(_: usize) {
     loop {
         kernel::sched::sleep_until(kernel::time::now_ns() + SEC);
         tick += 1;
-        // 5 秒ごとに、ジャーナルにコミットしただけのものを本来の場所に書く(チェックポイント)
+        // 毎秒、まとめていた変更をジャーナルにコミットする(group commit。電源が切れて失うのは
+        // 最後の 1 秒ほど)。5 秒ごとに、コミットしただけのものを本来の場所に書く(チェックポイント)
         let checkpoint = if tick % 5 == 0 {
             user::sync_filesystems()
         } else {
-            Ok(())
+            user::commit_filesystems()
         };
         if let Err(e) = checkpoint.and_then(|_| kernel::block::flush_older_all(5 * SEC)) {
             kernel::println!("flusher: {e:?}");

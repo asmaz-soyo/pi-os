@@ -42,9 +42,15 @@ struct Inner {
     journal_ino: u32,
     /// 進行中のトランザクション:ブロック番号 → 新しい中身。操作の間の書き込みはここに貯める
     tx: crate::sync::SpinLock<Option<alloc::collections::BTreeMap<u64, Vec<u8>>>>,
+    /// 終わったが、まだジャーナルにコミットしていないトランザクションをまとめたもの(group commit)。
+    /// 一定の量を超えたとき、sync のとき、後ろの書き出しが来たとき(1 秒ごと)にまとめてコミットする
+    running: crate::sync::SpinLock<alloc::collections::BTreeMap<u64, Vec<u8>>>,
     /// ジャーナルの今の様子(ジャーナルがあるときだけ)
     journal_state: crate::sync::SpinLock<Option<JournalState>>,
 }
+
+/// まとめ中のトランザクションが、これだけのブロックになったらコミットする
+const GROUP_COMMIT_BLOCKS: usize = 128;
 
 /// コミットしたが、まだ本来の場所に書いていない(チェックポイントしていない)ものの管理
 struct JournalState {
@@ -110,11 +116,14 @@ impl Inner {
     /// チェックポイントしていないもの)があれば、そちらを優先する
     fn read_bytes(&self, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
         let tx = self.tx.lock();
+        let running = self.running.lock();
         let js = self.journal_state.lock();
         let tx_blocks = tx.as_ref().filter(|b| !b.is_empty());
+        let grouped = Some(&*running).filter(|r| !r.is_empty());
         let committed = js.as_ref().map(|j| &j.committed).filter(|c| !c.is_empty());
-        if tx_blocks.is_none() && committed.is_none() {
+        if tx_blocks.is_none() && grouped.is_none() && committed.is_none() {
             drop(js);
+            drop(running);
             drop(tx);
             return self.raw_read(offset, buf);
         }
@@ -126,6 +135,7 @@ impl Inner {
             let n = (bs as usize - within).min(buf.len() - done);
             let newer = tx_blocks
                 .and_then(|t| t.get(&block))
+                .or_else(|| grouped.and_then(|r| r.get(&block)))
                 .or_else(|| committed.and_then(|c| c.get(&block)));
             match newer {
                 Some(data) => buf[done..done + n].copy_from_slice(&data[within..within + n]),
@@ -154,9 +164,13 @@ impl Inner {
                 alloc::collections::btree_map::Entry::Vacant(e) => {
                     let mut old = vec![0u8; bs as usize];
                     if n < bs as usize {
-                        // コミット済みでまだディスクにない中身があれば、それが今の中身
+                        // まとめ中か、コミット済みでまだディスクにない中身があれば、それが今の中身
+                        let grouped = self.running.lock().get(&block).cloned();
                         let js = self.journal_state.lock();
-                        match js.as_ref().and_then(|j| j.committed.get(&block)) {
+                        match grouped
+                            .as_ref()
+                            .or(js.as_ref().and_then(|j| j.committed.get(&block)))
+                        {
                             Some(c) => old.copy_from_slice(c),
                             None => {
                                 drop(js);
@@ -191,7 +205,13 @@ impl Inner {
         if stale {
             self.checkpoint()?;
         }
-        let pending = self.tx.lock().as_mut().and_then(|t| t.remove(&block));
+        // 進行中か、まとめ中のトランザクションにあれば(確保したときに 0 で埋めた、など)、外して合わせる
+        let pending = self
+            .tx
+            .lock()
+            .as_mut()
+            .and_then(|t| t.remove(&block))
+            .or_else(|| self.running.lock().remove(&block));
         match pending {
             Some(mut whole) => {
                 whole[within..within + data.len()].copy_from_slice(data);
@@ -810,10 +830,34 @@ impl Inner {
         let result = f();
         let blocks = self.tx.lock().take().unwrap_or_default();
         let r = result?;
-        if !blocks.is_empty() {
-            self.commit(&blocks)?;
+        // すぐにはコミットせず、まとめ中のものに足す(同じブロックは新しいほうで上書き)。
+        // write のたびにコミットして、ディスクに書き終わるのを待たずに済む(group commit)
+        let full = {
+            let mut running = self.running.lock();
+            running.extend(blocks);
+            running.len() >= GROUP_COMMIT_BLOCKS
+        };
+        if full {
+            self.commit_running()?;
         }
         Ok(r)
+    }
+
+    /// まとめ中のトランザクションを、1 つのトランザクションとしてジャーナルにコミットする
+    fn commit_running(&self) -> Result<(), Errno> {
+        let blocks = core::mem::take(&mut *self.running.lock());
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.commit(&blocks) {
+            // コミットできなかった:まとめ中に戻す(後で新しい変更と一緒にもう一度)
+            let mut running = self.running.lock();
+            for (b, d) in blocks {
+                running.entry(b).or_insert(d);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// ディスクの書き込みを最後まで済ませる(順番を守るための区切り)
@@ -1194,6 +1238,7 @@ impl Ext2 {
             meta: crate::sync::SpinLock::new(()),
             journal_ino: 0,
             tx: crate::sync::SpinLock::new(None),
+            running: crate::sync::SpinLock::new(alloc::collections::BTreeMap::new()),
             journal_state: crate::sync::SpinLock::new(None),
         };
         probe.read_bytes(1024, &mut sb)?;
@@ -1233,6 +1278,7 @@ impl Ext2 {
                     0
                 },
                 tx: crate::sync::SpinLock::new(None),
+                running: crate::sync::SpinLock::new(alloc::collections::BTreeMap::new()),
                 journal_state: crate::sync::SpinLock::new(None),
             }),
         };
@@ -1321,10 +1367,17 @@ impl FileSystem for Ext2 {
         })
     }
 
-    /// ジャーナルにコミットしただけのものを、本来の場所まで書く
+    /// まとめ中のものをコミットし、ジャーナルにコミットしただけのものを、本来の場所まで書く
     fn sync(&self) -> Result<(), Errno> {
         let _meta = self.inner.meta.lock();
+        self.inner.commit_running()?;
         self.inner.checkpoint()
+    }
+
+    /// まとめ中のトランザクションをジャーナルにコミットする(後ろの書き出しが 1 秒ごとに呼ぶ)
+    fn commit(&self) -> Result<(), Errno> {
+        let _meta = self.inner.meta.lock();
+        self.inner.commit_running()
     }
 
     /// 名前は VFS を通してしか変わらないので、dentry キャッシュに覚えてよい
@@ -2275,9 +2328,13 @@ mod write_tests {
         fs.rename("/d/f", "/d/g").unwrap();
         fs.lookup("/d/g").unwrap().set_mode(0o600).unwrap();
         fs.unlink("/keep.txt", false).unwrap();
-        // それぞれの操作がトランザクションとしてジャーナルを通った(大きな書き込みは何回かに分かれる)
+        // group commit:操作はまとめ中で、まだジャーナルにない
+        assert_eq!(next_seq(&fs), before);
+        // 後ろの書き出し(1 秒ごと)がコミットすると、ジャーナルを通る
+        fs.commit().unwrap();
         let after = next_seq(&fs);
-        assert!(after >= before + 7, "{before} -> {after}");
+        assert!(after > before, "{before} -> {after}");
+        assert_ne!(journal_super(&fs).start, 0);
         // sync で本来の場所まで書くと、ジャーナルは空になる
         fs.sync().unwrap();
         assert_eq!(journal_super(&fs).start, 0, "everything was checkpointed");
@@ -2335,13 +2392,19 @@ mod write_tests {
     }
 
     /// 一続きの操作(エラーは無視:電源が切れた後は、カーネルの中の状態とディスクが食い違うので)
+    /// 操作のあいだに、後ろの書き出し(1 秒ごとの group commit)が来たことにする
     fn workload(fs: &Ext2, data: &[u8]) {
         let _ = fs.mkdir("/d", 0o755);
+        let _ = fs.commit();
         if let Ok(f) = fs.create("/d/f", 0o644) {
+            let _ = fs.commit();
             let _ = f.write(0, data);
         }
+        let _ = fs.commit();
         let _ = fs.rename("/d/f", "/g");
+        let _ = fs.commit();
         let _ = fs.unlink("/keep.txt", false);
+        let _ = fs.commit();
     }
 
     fn bytes_of(disk: &crate::sync::SpinLock<RamDisk>) -> Vec<u8> {
@@ -2450,6 +2513,7 @@ mod write_tests {
         written.store(0, Relaxed);
         let data: Vec<u8> = (0..200 * 1024u32).map(|i| (i % 253) as u8).collect();
         f.write(0, &data).unwrap();
+        fs.commit().unwrap(); // メタデータをジャーナルへ
         let sectors = data.len() / BLOCK_SIZE;
         let n = written.load(Relaxed);
         assert!(
@@ -2502,6 +2566,52 @@ mod write_tests {
         }
     }
 
+    /// 今のディスクの中身の写し(電源が切れた瞬間のまね:メモリの中のものは含まない)
+    fn snapshot(disk: &SharedDisk) -> SharedDisk {
+        let mut v = Vec::new();
+        let mut sec = [0u8; BLOCK_SIZE];
+        let mut g = disk.lock();
+        for lba in 0..g.block_count() {
+            g.read_block(lba, &mut sec).unwrap();
+            v.extend_from_slice(&sec);
+        }
+        shared(Box::new(RamDisk::from_bytes(&v)))
+    }
+
+    #[test]
+    fn many_small_operations_are_committed_together() {
+        // group commit:小さな書き込みを何十回しても、コミット(とディスクの区切り)は 1 回
+        let disk = ext3_with_journal(&[]);
+        let fs = Ext2::new(disk.clone()).unwrap();
+        let f = fs.create("/log", 0o644).unwrap();
+        let before = next_seq(&fs);
+        for i in 0..50u64 {
+            f.write(i * 100, &[b'x'; 100]).unwrap();
+        }
+        // まとめ中でも、読めば新しい中身が見える
+        assert_eq!(read_all(&fs, "/log").len(), 5000);
+        fs.commit().unwrap();
+        assert_eq!(next_seq(&fs), before + 1, "one transaction for 50 writes");
+        // コミットしたので、電源が切れても残る
+        let fs2 = Ext2::new(snapshot(&disk)).unwrap();
+        assert_eq!(read_all(&fs2, "/log"), std::vec![b'x'; 5000]);
+        fs.sync().unwrap();
+        fsck(&disk);
+    }
+
+    #[test]
+    fn uncommitted_changes_are_lost_by_a_power_cut_but_the_fs_stays_consistent() {
+        let disk = ext3_with_journal(&[]);
+        let fs = Ext2::new(disk.clone()).unwrap();
+        fs.create("/late", 0o644).unwrap();
+        // コミットの前に電源が切れた:作ったことはなかったことになる(1 秒ほどの変更を失う)
+        let fs2 = Ext2::new(snapshot(&disk)).unwrap();
+        assert!(fs2.lookup("/late").is_err());
+        drop(fs2);
+        fsck(&disk);
+        drop(fs);
+    }
+
     #[test]
     fn committed_but_not_checkpointed_work_survives_a_crash() {
         let disk = ext3_with_journal(&[]);
@@ -2512,6 +2622,8 @@ mod write_tests {
                 .unwrap()
                 .write(0, b"journaled")
                 .unwrap();
+            // 後ろの書き出しがコミットした(group commit)
+            fs.commit().unwrap();
             // sync しないで電源が切れた(本来の場所には書いていない)
             assert_ne!(journal_super(&fs).start, 0, "the journal holds the work");
         }

@@ -599,6 +599,11 @@ pub fn sync_filesystems() -> Result<(), Errno> {
     vfs().0.sync()
 }
 
+/// まとめていた変更を、ジャーナルにコミットする
+pub fn commit_filesystems() -> Result<(), Errno> {
+    vfs().0.commit()
+}
+
 /// プログラム `path` を新しいプロセスとして動かし始める。
 pub fn spawn_program(path: &str, argv: &[&[u8]]) -> Result<kernel::process::Pid, Errno> {
     let file = vfs().0.lookup(path)?;

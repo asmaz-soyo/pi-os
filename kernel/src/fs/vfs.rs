@@ -488,6 +488,12 @@ pub trait FileSystem: Send + Sync {
         Ok(())
     }
 
+    /// まとめていた変更を、ジャーナルにコミットする(電源が切れても失わないように)。
+    /// 本来の場所に書くのは `sync`
+    fn commit(&self) -> Result<(), Errno> {
+        Ok(())
+    }
+
     /// 見つけた名前を VFS の dentry キャッシュに覚えてよいか。名前が VFS を通らずに変わる
     /// ファイルシステム(/proc のプロセス、/dev のデバイス)は false
     fn cacheable(&self) -> bool {
@@ -630,6 +636,14 @@ impl Vfs {
         self.lookup(&path)?;
         let (fs, _) = self.resolve(&path)?;
         fs.statfs()
+    }
+
+    /// マウントしているすべてのファイルシステムの、まとめていた変更をコミットする
+    pub fn commit(&self) -> Result<(), Errno> {
+        for (_, fs, _) in &self.mounts {
+            fs.commit()?;
+        }
+        Ok(())
     }
 
     /// マウントしているすべてのファイルシステムを sync する
