@@ -403,6 +403,14 @@ fn user_task_entry(arg: usize) {
     unsafe { context::enter_user_noreturn(&frame) }
 }
 
+/// init(このカーネル)が動かすプログラムの環境変数。HOME と TERM は Linux のカーネルが init に
+/// 渡すもの、PATH は init が足すもの(BusyBox の init と同じ)。子は execve でこれを受け継ぐ
+const INIT_ENV: &[&[u8]] = &[
+    b"HOME=/",
+    b"TERM=linux",
+    b"PATH=/sbin:/usr/sbin:/bin:/usr/bin",
+];
+
 /// プログラム `image` を `argv` で新しいプロセスとして動かし始める。
 /// `exe` は `image` のファイルの絶対パス(/proc/<pid>/exe。ファイルでなければ空)
 pub fn spawn_user(
@@ -427,7 +435,7 @@ pub fn spawn_user(
         None => None,
     };
     let loaded =
-        kernel::exec::load_with_interp(&mut mem, image, interp.as_deref(), argv, &[], random)?;
+        kernel::exec::load_with_interp(&mut mem, image, interp.as_deref(), argv, INIT_ENV, random)?;
     let (vfs, console) = vfs();
     let mut process = Process::new(mem, loaded, vfs, console);
     process.new_space = new_user_space;

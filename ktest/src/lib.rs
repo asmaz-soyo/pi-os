@@ -329,6 +329,17 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn programs_start_with_the_environment_init_gives() {
+            // Linux のカーネルが init に渡す HOME と TERM、init が足す PATH(BusyBox の init と同じ)。
+            // PATH がないと、PATH を環境から読むプログラム(uv など)はコマンドを探せない
+            let script = b"env | grep -qx 'PATH=/sbin:/usr/sbin:/bin:/usr/bin' || exit 3
+                env | grep -qx 'HOME=/' || exit 4
+                env | grep -qx 'TERM=linux' || exit 5";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn proc_self_exe_is_the_running_program() {
             // ls は BusyBox のアプレット(/bin/ls → /bin/busybox)なので、ls が見る自分の
             // /proc/self/exe は /bin/busybox を指す(readlink のアプレットは入れていない)。
