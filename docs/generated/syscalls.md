@@ -74,6 +74,8 @@
 | 136 | `rt_sigpending` | 2 |
 | 139 | `rt_sigreturn` | 0 |
 | 160 | `uname` | 1 |
+| 163 | `getrlimit` | 2 |
+| 164 | `setrlimit` | 2 |
 | 166 | `umask` | 1 |
 | 167 | `prctl` | 5 |
 | 172 | `getpid` | 0 |
@@ -109,7 +111,8 @@
 | 233 | `madvise` | 3 |
 | 242 | `accept4` | 4 |
 | 260 | `wait4` | 4 |
+| 261 | `prlimit64` | 4 |
 | 276 | `renameat2` | 5 |
 | 278 | `getrandom` | 3 |
 
-合計 106 個
+合計 109 個

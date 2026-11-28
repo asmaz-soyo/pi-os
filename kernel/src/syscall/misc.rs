@@ -195,3 +195,45 @@ pub fn fill_random(buf: &mut [u8]) {
         chunk.copy_from_slice(&r[..chunk.len()]);
     }
 }
+
+/// prlimit64(pid, resource, new, old):資源の上限を読み(old が 0 でなければ)、変える(new が 0 で
+/// なければ)。getrlimit と setrlimit もこれで済ませる。`struct rlimit { rlim_cur, rlim_max }`。
+/// 対象は自分のプロセスだけ(pid が 0 か自分。ほかのプロセスはまだ扱わないので ESRCH)
+pub fn prlimit64(
+    p: &mut Process,
+    pid: u64,
+    resource: u64,
+    new: u64,
+    old: u64,
+) -> Result<u64, Errno> {
+    use crate::rlimit::{Limit, RLIMIT_NOFILE};
+    if pid != 0 && pid != p.tgid as u64 {
+        return Err(Errno::ESRCH);
+    }
+    let resource = usize::try_from(resource).map_err(|_| Errno::EINVAL)?;
+    let current = p.rlimits.lock().get(resource)?;
+    let wanted = if new != 0 {
+        let mut b = [0u8; 16];
+        p.mem.copy_from_user(VirtAddr(new), &mut b)?;
+        let word = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        Some(Limit {
+            cur: word(0),
+            max: word(8),
+        })
+    } else {
+        None
+    };
+    if old != 0 {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&current.cur.to_le_bytes());
+        b[8..].copy_from_slice(&current.max.to_le_bytes());
+        p.mem.copy_to_user(VirtAddr(old), &b)?;
+    }
+    if let Some(limit) = wanted {
+        p.rlimits.lock().set(resource, limit, p.cred.euid == 0)?;
+        if resource == RLIMIT_NOFILE {
+            p.fds.set_limit(limit.cur as usize);
+        }
+    }
+    Ok(0)
+}

@@ -88,6 +88,8 @@ pub mod nr {
     pub const RT_SIGPENDING: u64 = 136;
     pub const RT_SIGRETURN: u64 = 139;
     pub const UNAME: u64 = 160;
+    pub const GETRLIMIT: u64 = 163;
+    pub const SETRLIMIT: u64 = 164;
     pub const UMASK: u64 = 166;
     pub const PRCTL: u64 = 167;
     pub const GETPID: u64 = 172;
@@ -123,6 +125,7 @@ pub mod nr {
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
     pub const WAIT4: u64 = 260;
+    pub const PRLIMIT64: u64 = 261;
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
 }
@@ -325,6 +328,8 @@ table! {
     nr::RT_SIGPENDING, "rt_sigpending", 2 => |p, a| result(signal::rt_sigpending(p, a[0], a[1]));
     nr::RT_SIGRETURN, "rt_sigreturn", 0 => |p, a| Action::SigReturn;
     nr::UNAME, "uname", 1 => |p, a| result(misc::uname(p, a[0]));
+    nr::GETRLIMIT, "getrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], 0, a[1]));
+    nr::SETRLIMIT, "setrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], a[1], 0));
     nr::UMASK, "umask", 1 => |p, a| {
         let old = p.umask;
         p.umask = a[0] as u32 & 0o777;
@@ -367,6 +372,7 @@ table! {
     nr::MADVISE, "madvise", 3 => |p, a| result(mm::madvise(p, a[0], a[1], a[2]));
     nr::ACCEPT4, "accept4", 4 => |p, a| result(net::accept4(p, a[0], a[1], a[2], a[3]));
     nr::WAIT4, "wait4", 4 => |p, a| result(proc::wait4(p, a[0] as i64, a[1], a[2]));
+    nr::PRLIMIT64, "prlimit64", 4 => |p, a| result(misc::prlimit64(p, a[0], a[1], a[2], a[3]));
     nr::RENAMEAT2, "renameat2", 5
         => |p, a| result(fs::renameat2(p, a[0], a[1], a[2], a[3], a[4]));
     nr::GETRANDOM, "getrandom", 3 => |p, a| result(misc::getrandom(p, a[0], a[1]));
@@ -466,6 +472,8 @@ mod tests_pipe;
 mod tests_proc;
 #[cfg(test)]
 mod tests_rename;
+#[cfg(test)]
+mod tests_rlimit;
 #[cfg(test)]
 mod tests_signal;
 #[cfg(test)]

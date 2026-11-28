@@ -86,6 +86,8 @@ pub struct Process {
     pub rt_priority: u8,
     /// 作るときに消す権限のビット(umask)
     pub umask: u32,
+    /// 資源の上限(スレッドで共有する。fork は写す)
+    pub rlimits: Arc<SpinLock<crate::rlimit::Limits>>,
 }
 
 impl Process {
@@ -119,6 +121,7 @@ impl Process {
             restart: None,
             rt_priority: 0,
             umask: 0o022,
+            rlimits: Arc::new(SpinLock::new(crate::rlimit::Limits::default())),
         }
     }
 
@@ -153,6 +156,7 @@ impl Process {
             cred: self.cred.clone(),
             rt_priority: self.rt_priority,
             umask: self.umask,
+            rlimits: self.rlimits.clone(),
         }
     }
 
@@ -181,6 +185,7 @@ impl Process {
             cred: self.cred.clone(),
             rt_priority: self.rt_priority,
             umask: self.umask,
+            rlimits: Arc::new(SpinLock::new(self.rlimits.lock().clone())),
         })
     }
 }

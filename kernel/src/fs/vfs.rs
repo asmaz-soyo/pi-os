@@ -259,6 +259,8 @@ struct Table {
     fds: Vec<Option<Arc<OpenFile>>>,
     /// close-on-exec の印が付いた番号(execve で閉じる)
     cloexec: alloc::collections::BTreeSet<usize>,
+    /// 使ってよい番号の上限(この番号から先は使えない。RLIMIT_NOFILE の soft)
+    limit: usize,
 }
 
 /// 1つのプロセスが開けるファイルの数
@@ -280,6 +282,7 @@ impl FdTable {
             inner: Arc::new(crate::sync::SpinLock::new(Table {
                 fds: Vec::new(),
                 cloexec: alloc::collections::BTreeSet::new(),
+                limit: MAX_FDS,
             })),
         }
     }
@@ -296,16 +299,24 @@ impl FdTable {
         self.insert_from(0, file)
     }
 
-    /// `min` 以上で空いている一番小さい番号に入れる。
+    /// `min` 以上で空いている一番小さい番号に入れる。`min` が上限以上なら EINVAL(fcntl の F_DUPFD)
     pub fn insert_from(&mut self, min: usize, file: Arc<OpenFile>) -> Result<usize, Errno> {
         let mut t = self.inner.lock();
-        let fd = (min..MAX_FDS)
+        if min >= t.limit {
+            return Err(Errno::EINVAL);
+        }
+        let fd = (min..t.limit)
             .find(|&i| t.fds.get(i).is_none_or(Option::is_none))
             .ok_or(Errno::EMFILE)?;
         let old = t.put(fd, file)?;
         drop(t);
         drop(old);
         Ok(fd)
+    }
+
+    /// 使ってよい番号を `limit` 未満にする(RLIMIT_NOFILE)。開いているものは閉じない(Linux と同じ)
+    pub fn set_limit(&mut self, limit: usize) {
+        self.inner.lock().limit = limit.min(MAX_FDS);
     }
 
     /// 番号 `fd` に入れる(開いていれば閉じてから)。
@@ -367,7 +378,7 @@ impl FdTable {
 impl Table {
     /// 番号 `fd` に入れ、前に入っていたものを返す
     fn put(&mut self, fd: usize, file: Arc<OpenFile>) -> Result<Option<Arc<OpenFile>>, Errno> {
-        if fd >= MAX_FDS {
+        if fd >= self.limit {
             return Err(Errno::EBADF);
         }
         if self.fds.len() <= fd {

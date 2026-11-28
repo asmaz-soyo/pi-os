@@ -20,6 +20,7 @@ pub mod mm;
 pub mod net;
 pub mod panic;
 pub mod process;
+pub mod rlimit;
 pub mod sched;
 pub mod signal;
 pub mod sync;
