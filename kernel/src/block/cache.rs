@@ -10,7 +10,13 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use hal::block::{BLOCK_SIZE, BlockDevice, BlockError};
+
+/// 読み損ねたときに、続けて読んでおくセクタの数(16KiB)。キャッシュの半分までにする
+pub const READAHEAD: usize = 32;
+/// 1 回の要求で書く、続いたセクタの数の上限(64KiB)
+const MAX_RUN: usize = 128;
 
 struct Entry {
     data: Box<[u8; BLOCK_SIZE]>,
@@ -92,10 +98,11 @@ impl CachedDevice {
         // 捨てるもののバッファを使い回す(セクタごとに確保し直さない)
         let buffer = if self.entries.len() >= self.capacity {
             let (_, oldest) = self.order.pop_first().expect("cache is full");
-            let e = self.entries.remove(&oldest).expect("listed in order");
-            if e.dirty {
-                self.inner.write_block(oldest, &e.data)?;
+            if self.entries.get(&oldest).is_some_and(|e| e.dirty) {
+                // 汚れていれば、続いた汚れたセクタと一緒に 1 回で書く(大きなファイルの書き込みは続く)
+                self.write_run_around(oldest)?;
             }
+            let e = self.entries.remove(&oldest).expect("listed in order");
             Some(e.data)
         } else {
             None
@@ -117,6 +124,55 @@ impl CachedDevice {
     }
 }
 
+impl CachedDevice {
+    /// 汚れたセクタ `lba` を含む、続いた汚れたセクタの並びを 1 回で書き、きれいにする
+    fn write_run_around(&mut self, lba: u64) -> Result<(), BlockError> {
+        let dirty = |s: &Self, l: u64| s.entries.get(&l).is_some_and(|e| e.dirty);
+        let mut start = lba;
+        while start > 0 && lba - start + 1 < MAX_RUN as u64 && dirty(self, start - 1) {
+            start -= 1;
+        }
+        let mut end = lba + 1;
+        while ((end - start) as usize) < MAX_RUN && dirty(self, end) {
+            end += 1;
+        }
+        self.write_range(start, end)
+    }
+
+    /// `start..end`(どれも汚れたセクタ)を 1 回で書き、きれいにする
+    fn write_range(&mut self, start: u64, end: u64) -> Result<(), BlockError> {
+        let mut buf = Vec::with_capacity((end - start) as usize * BLOCK_SIZE);
+        for l in start..end {
+            buf.extend_from_slice(&*self.entries[&l].data);
+        }
+        self.inner.write_blocks(start, &buf)?;
+        for l in start..end {
+            self.entries.get_mut(&l).expect("listed above").dirty = false;
+        }
+        Ok(())
+    }
+
+    /// 汚れたセクタのうち `pick` に当たるものを、続いた並びごとに書く(番号の順)
+    fn write_dirty(&mut self, pick: impl Fn(&Entry) -> bool) -> Result<(), BlockError> {
+        let lbas: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.dirty && pick(e))
+            .map(|(&l, _)| l)
+            .collect();
+        let mut i = 0;
+        while i < lbas.len() {
+            let mut j = i + 1;
+            while j < lbas.len() && lbas[j] == lbas[j - 1] + 1 && j - i < MAX_RUN {
+                j += 1;
+            }
+            self.write_range(lbas[i], lbas[j - 1] + 1)?;
+            i = j;
+        }
+        Ok(())
+    }
+}
+
 impl BlockDevice for CachedDevice {
     fn block_count(&self) -> u64 {
         self.inner.block_count()
@@ -128,8 +184,25 @@ impl BlockDevice for CachedDevice {
             self.touch(lba);
             return Ok(());
         }
-        self.inner.read_block(lba, buf)?;
-        self.remember(lba, buf, false)
+        // 先読み:続きのセクタも 1 回の要求で読んでおく(ディスクの終わりと、キャッシュの半分まで)
+        let n = READAHEAD
+            .min(self.capacity / 2)
+            .max(1)
+            .min((self.inner.block_count() - lba) as usize);
+        let mut run = alloc::vec![0u8; n * BLOCK_SIZE];
+        self.inner.read_blocks(lba, &mut run)?;
+        buf.copy_from_slice(&run[..BLOCK_SIZE]);
+        self.remember(lba, buf, false)?;
+        for (i, chunk) in run.as_chunks::<BLOCK_SIZE>().0.iter().enumerate().skip(1) {
+            let l = lba + i as u64;
+            // もう覚えているもの(書いたばかりで汚れているかもしれない)は、そのまま
+            if !self.entries.contains_key(&l) {
+                self.remember(l, chunk, false)?;
+            }
+        }
+        // 読んだセクタを、一番最近に使ったものにしておく(先読みの分で押し出されないように)
+        self.touch(lba);
+        Ok(())
     }
 
     fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
@@ -139,26 +212,15 @@ impl BlockDevice for CachedDevice {
         self.remember(lba, buf, self.write_back)
     }
 
-    /// 汚れたセクタを、番号の順にディスクへ書く
+    /// 汚れたセクタを、番号の順に、続いた並びごとに 1 回でディスクへ書く
     fn flush(&mut self) -> Result<(), BlockError> {
-        for (&lba, e) in self.entries.iter_mut() {
-            if e.dirty {
-                self.inner.write_block(lba, &e.data)?;
-                e.dirty = false;
-            }
-        }
+        self.write_dirty(|_| true)?;
         self.inner.flush()
     }
 
     fn flush_older(&mut self, age_ns: u64) -> Result<(), BlockError> {
         let now = (self.now)();
-        for (&lba, e) in self.entries.iter_mut() {
-            if e.dirty && now.saturating_sub(e.dirty_since) >= age_ns {
-                self.inner.write_block(lba, &e.data)?;
-                e.dirty = false;
-            }
-        }
-        Ok(())
+        self.write_dirty(|e| now.saturating_sub(e.dirty_since) >= age_ns)
     }
 }
 
@@ -186,6 +248,11 @@ mod tests {
             self.1.fetch_add(1, Ordering::Relaxed);
             self.0.write_block(lba, buf)
         }
+        /// 続いたセクタをまとめて書く要求も、1 回と数える
+        fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.write_blocks(lba, buf)
+        }
     }
 
     fn write_back(capacity: usize) -> (CachedDevice, Arc<AtomicUsize>) {
@@ -210,13 +277,13 @@ mod tests {
         dev.flush().unwrap();
         assert_eq!(
             writes.load(Ordering::Relaxed),
-            2,
-            "one write per dirty sector"
+            1,
+            "sectors 1 and 2 are next to each other: one request"
         );
         dev.inner.read_block(1, &mut buf).unwrap();
         assert_eq!(buf, [2; BLOCK_SIZE]);
         dev.flush().unwrap();
-        assert_eq!(writes.load(Ordering::Relaxed), 2, "nothing left to write");
+        assert_eq!(writes.load(Ordering::Relaxed), 1, "nothing left to write");
     }
 
     static FAKE_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -262,6 +329,36 @@ mod tests {
     }
 
     #[test]
+    fn flush_writes_each_run_of_dirty_sectors_in_one_request() {
+        let (mut dev, writes) = write_back(16);
+        for lba in [1, 2, 3, 10] {
+            dev.write_block(lba, &[lba as u8; BLOCK_SIZE]).unwrap();
+        }
+        dev.flush().unwrap();
+        assert_eq!(writes.load(Ordering::Relaxed), 2, "1-3 and 10");
+        let mut buf = [0u8; BLOCK_SIZE];
+        dev.inner.read_block(2, &mut buf).unwrap();
+        assert_eq!(buf, [2; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn dropping_a_dirty_sector_writes_its_dirty_neighbours_too() {
+        let (mut dev, writes) = write_back(3);
+        for lba in [1, 2, 3] {
+            dev.write_block(lba, &[lba as u8; BLOCK_SIZE]).unwrap();
+        }
+        let mut buf = [0u8; BLOCK_SIZE];
+        dev.read_block(40, &mut buf).unwrap(); // いっぱい:1 を捨てる。2 と 3 も一緒に書く
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        for lba in [41, 42] {
+            dev.read_block(lba, &mut buf).unwrap(); // 2 と 3 を捨てても、もう書かない
+        }
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        dev.inner.read_block(3, &mut buf).unwrap();
+        assert_eq!(buf, [3; BLOCK_SIZE]);
+    }
+
+    #[test]
     fn a_dirty_sector_is_written_before_it_is_dropped() {
         let (mut dev, writes) = write_back(1);
         dev.write_block(1, &[7; BLOCK_SIZE]).unwrap();
@@ -283,6 +380,40 @@ mod tests {
         fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
             self.0.write_block(lba, buf)
         }
+        /// 続いたセクタをまとめて読む要求も、1 回と数える
+        fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read_blocks(lba, buf)
+        }
+    }
+
+    #[test]
+    fn a_miss_reads_the_following_sectors_in_the_same_request() {
+        // 先読み:ディスクへの要求は重いので、続きのセクタも 1 回で読んでおく
+        let (mut dev, reads) = cached(64);
+        let mut buf = [0u8; BLOCK_SIZE];
+        for lba in 5..5 + READAHEAD as u64 {
+            dev.read_block(lba, &mut buf).unwrap();
+            assert_eq!(buf, [lba as u8; BLOCK_SIZE]);
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        // ディスクの終わりを越えては読まない
+        dev.read_block(63, &mut buf).unwrap();
+        assert_eq!(buf, [63; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn read_ahead_does_not_overwrite_newer_data_in_the_cache() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut dev = CachedDevice::write_back(
+            Box::new(CountingWrites(RamDisk::new(64), writes.clone())),
+            64,
+        );
+        dev.write_block(3, &[9; BLOCK_SIZE]).unwrap(); // 汚れたまま
+        let mut buf = [0u8; BLOCK_SIZE];
+        dev.read_block(2, &mut buf).unwrap(); // 3 も先読みの範囲
+        dev.read_block(3, &mut buf).unwrap();
+        assert_eq!(buf, [9; BLOCK_SIZE]);
     }
 
     fn cached(capacity: usize) -> (CachedDevice, Arc<AtomicUsize>) {

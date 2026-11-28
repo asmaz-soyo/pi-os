@@ -105,6 +105,24 @@ impl BlockDevice for PartitionDevice {
         self.disk.lock().write_block(lba, buf)
     }
 
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), hal::block::BlockError> {
+        let n = (buf.len() / BLOCK_SIZE) as u64;
+        if n > 0 {
+            self.map(lba + n - 1)?; // 最後のブロックも中にあること
+        }
+        let lba = self.map(lba)?;
+        self.disk.lock().read_blocks(lba, buf)
+    }
+
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), hal::block::BlockError> {
+        let n = (buf.len() / BLOCK_SIZE) as u64;
+        if n > 0 {
+            self.map(lba + n - 1)?;
+        }
+        let lba = self.map(lba)?;
+        self.disk.lock().write_blocks(lba, buf)
+    }
+
     fn flush(&mut self) -> Result<(), hal::block::BlockError> {
         self.disk.lock().flush()
     }

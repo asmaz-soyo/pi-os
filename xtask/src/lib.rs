@@ -167,7 +167,7 @@ impl Bsp {
     /// cargo はテストを BSP のクレートのディレクトリで動かすので、ルートは `../../`。
     pub fn qemu_runner(self) -> String {
         format!(
-            "timeout 180 qemu-system-aarch64 {} -kernel",
+            "timeout 300 qemu-system-aarch64 {} -kernel",
             self.qemu_args("../../").join(" ")
         )
     }

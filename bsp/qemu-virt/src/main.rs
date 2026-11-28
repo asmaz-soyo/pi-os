@@ -165,6 +165,22 @@ mod tests {
     }
 
     #[test_case]
+    fn uv_makes_a_venv_and_runs_python_in_a_project() {
+        // ネットワークを使わない通し:仮想環境を作り、プロジェクトを作って uv run する。
+        // uv run は子の PATH を変えるので fork + exec(コピーオンライト)、子を待つのは pidfd と
+        // epoll、exec の失敗の知らせは SEQPACKET、プロセスグループも使う
+        let script = b"export HOME=/tmp/uv-run; mkdir -p $HOME; cd $HOME
+            uv venv --python /usr/bin/python3 v >/dev/null 2>&1 || exit 3
+            test \"$(v/bin/python -c 'import sys; print(sys.prefix)')\" = $HOME/v || exit 4
+            uv init demo --no-package --no-workspace --vcs none --python /usr/bin/python3 >/dev/null 2>&1 || exit 5
+            cd demo
+            test \"$(uv run --offline python -c 'print(6 * 7)' 2>/dev/null)\" = 42 || exit 6
+            uv run --offline nonexistent-command 2>&1 | grep -q 'No such file or directory' || exit 7";
+        let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+        assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+    }
+
+    #[test_case]
     fn the_fat32_partition_of_the_disk_is_mounted_on_boot() {
         assert_eq!(boot::run_program("/bin/bootread", &[b"bootread"]), Ok(0));
     }

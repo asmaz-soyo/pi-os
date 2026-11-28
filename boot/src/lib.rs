@@ -266,7 +266,9 @@ fn probe_virtio<B: Board>() {
 }
 
 fn probe_blk(pa: usize, letter: u8) -> bool {
-    let Ok(dma) = kernel::mm::alloc_frame() else {
+    // キューのページと、データ(最大 64KiB)の、物理的に続いたフレーム
+    let frames = virtio_blk::DMA_SIZE.div_ceil(PAGE_SIZE as usize);
+    let Ok(dma) = kernel::mm::alloc_frames(frames) else {
         return false;
     };
     // SAFETY: pa は virtio-mmio の枠で、デバイスの範囲としてマップ済み
@@ -274,7 +276,9 @@ fn probe_blk(pa: usize, letter: u8) -> bool {
     let dma_va = phys_to_virt(dma).0 as *mut u8;
     // SAFETY: dma は割り当てたばかりのフレームで、このドライバだけが使う
     let Some(dev) = (unsafe { virtio_blk::VirtioBlk::new(regs, dma_va, dma.0) }) else {
-        let _ = kernel::mm::release_frame(dma);
+        for i in 0..frames {
+            let _ = kernel::mm::release_frame(PhysAddr(dma.0 + (i as u64) * PAGE_SIZE));
+        }
         return false;
     };
     let name = alloc::format!("vd{}", letter as char);

@@ -4,14 +4,16 @@
 //! 「virtqueue」(記述子テーブル、avail リング、used リング)でやり取りする。
 //!
 //! ```text
-//! 1 ページ(4KiB)の DMA 領域
+//! DMA 領域(物理的に続いた DMA_SIZE バイト)
 //!   0      記述子テーブル(16 バイト × QUEUE_SIZE)
 //!   128    avail リング(ドライバ → デバイス:「この記述子を処理して」)
 //!   256    used リング(デバイス → ドライバ:「処理した」)
 //!   512    要求のヘッダ(種類、セクタ)
 //!   528    状態(デバイスが 0 = 成功を書く)
-//!   1024   データ(512 バイト)
+//!   4096   データ(最大 MAX_SECTORS セクタ = 64KiB)
 //! ```
+//!
+//! 1 回の要求で、続いたセクタを最大 MAX_SECTORS まとめて読み書きする(要求の往復は重いので)。
 //!
 //! 今は割り込みを使わず、used リングを見て待つ(ポーリング)。
 //! レジスタ、初期化の手順、virtqueue の数え方は virtio-mmio のクレート(virtio-net と共通)。
@@ -32,7 +34,11 @@ pub const AVAIL_OFFSET: usize = AVAIL;
 pub const USED_OFFSET: usize = USED;
 pub const HEADER_OFFSET: usize = 512;
 pub const STATUS_OFFSET: usize = 528;
-pub const DATA_OFFSET: usize = 1024;
+pub const DATA_OFFSET: usize = 4096;
+/// 1 回の要求で読み書きするセクタの数の上限
+pub const MAX_SECTORS: usize = 128;
+/// DMA 領域の大きさ(キューのページ + データ)
+pub const DMA_SIZE: usize = DATA_OFFSET + MAX_SECTORS * BLOCK_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
@@ -55,7 +61,8 @@ impl<M: Mmio> VirtioBlk<M> {
     /// デバイスを初期化する。virtio-blk でなければ `None`。
     ///
     /// # Safety
-    /// `dma` は 4KiB の書ける領域で、物理アドレスが `dma_pa`。このドライバだけが使うこと。
+    /// `dma` は DMA_SIZE バイトの、物理的に続いた書ける領域で、物理アドレスが `dma_pa`。
+    /// このドライバだけが使うこと。
     pub unsafe fn new(mut regs: M, dma: *mut u8, dma_pa: u64) -> Option<Self> {
         // 機能は VIRTIO_F_VERSION_1 だけ(下位 32 ビットは何も求めない)
         let (status, _) = negotiate(&mut regs, DEVICE_BLOCK, 0)?;
@@ -94,8 +101,10 @@ impl<M: Mmio> VirtioBlk<M> {
         unsafe { core::ptr::read_volatile(self.dma.add(off)) }
     }
 
-    /// 要求を組み立てて、デバイスに知らせる(完了は `poll` で確かめる)。
-    pub fn start(&mut self, kind: RequestKind, lba: u64, data: Option<&[u8; BLOCK_SIZE]>) {
+    /// `lba` から `sectors` セクタの要求を組み立てて、デバイスに知らせる(完了は `poll` で確かめる)。
+    /// 書くときは `data`(sectors × 512 バイト)を渡す
+    pub fn start(&mut self, kind: RequestKind, lba: u64, sectors: usize, data: Option<&[u8]>) {
+        assert!((1..=MAX_SECTORS).contains(&sectors));
         let ty: u32 = match kind {
             RequestKind::Read => 0,  // VIRTIO_BLK_T_IN
             RequestKind::Write => 1, // VIRTIO_BLK_T_OUT
@@ -105,7 +114,11 @@ impl<M: Mmio> VirtioBlk<M> {
         self.put(HEADER_OFFSET + 8, lba.to_le_bytes());
         self.put(STATUS_OFFSET, [0xffu8]);
         if let Some(d) = data {
-            self.put(DATA_OFFSET, *d);
+            assert_eq!(d.len(), sectors * BLOCK_SIZE);
+            // SAFETY: DATA_OFFSET から MAX_SECTORS セクタは DMA 領域の中
+            unsafe {
+                core::ptr::copy_nonoverlapping(d.as_ptr(), self.dma.add(DATA_OFFSET), d.len())
+            };
         }
         let data_flags = if kind == RequestKind::Read {
             DESC_NEXT | DESC_WRITE
@@ -116,7 +129,8 @@ impl<M: Mmio> VirtioBlk<M> {
         let (header, data, status) = (pa(HEADER_OFFSET), pa(DATA_OFFSET), pa(STATUS_OFFSET));
         // 記述子の鎖:ヘッダ → データ → 状態
         self.queue.desc(0, header, 16, DESC_NEXT, 1);
-        self.queue.desc(1, data, BLOCK_SIZE as u32, data_flags, 2);
+        self.queue
+            .desc(1, data, (sectors * BLOCK_SIZE) as u32, data_flags, 2);
         self.queue.desc(2, status, 1, DESC_WRITE, 0);
         self.queue.offer(0);
         self.regs.write(QUEUE_NOTIFY, 0);
@@ -132,11 +146,12 @@ impl<M: Mmio> VirtioBlk<M> {
         })
     }
 
-    /// 読んだデータを取り出す
-    pub fn take_data(&self, buf: &mut [u8; BLOCK_SIZE]) {
-        // SAFETY: DATA_OFFSET から 512 バイトは DMA 領域の中
+    /// 読んだデータを取り出す(`buf` の長さの分)
+    pub fn take_data(&self, buf: &mut [u8]) {
+        assert!(buf.len() <= MAX_SECTORS * BLOCK_SIZE);
+        // SAFETY: DATA_OFFSET から MAX_SECTORS セクタは DMA 領域の中
         unsafe {
-            core::ptr::copy_nonoverlapping(self.dma.add(DATA_OFFSET), buf.as_mut_ptr(), BLOCK_SIZE)
+            core::ptr::copy_nonoverlapping(self.dma.add(DATA_OFFSET), buf.as_mut_ptr(), buf.len())
         };
     }
 
@@ -150,27 +165,58 @@ impl<M: Mmio> VirtioBlk<M> {
     }
 }
 
+impl<M: Mmio> VirtioBlk<M> {
+    /// `lba` から `len` バイト(セクタの倍数)がディスクの中にあるか
+    fn check(&self, lba: u64, len: usize) -> Result<(), BlockError> {
+        let n = (len / BLOCK_SIZE) as u64;
+        if !len.is_multiple_of(BLOCK_SIZE)
+            || lba.checked_add(n).is_none_or(|end| end > self.capacity)
+        {
+            return Err(BlockError::OutOfRange);
+        }
+        Ok(())
+    }
+}
+
 impl<M: Mmio + Send> BlockDevice for VirtioBlk<M> {
     fn block_count(&self) -> u64 {
         self.capacity
     }
 
     fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), BlockError> {
-        if lba >= self.capacity {
-            return Err(BlockError::OutOfRange);
-        }
-        self.start(RequestKind::Read, lba, None);
-        self.wait()?;
-        self.take_data(buf);
-        Ok(())
+        self.read_blocks(lba, buf)
     }
 
     fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
-        if lba >= self.capacity {
-            return Err(BlockError::OutOfRange);
+        self.write_blocks(lba, buf)
+    }
+
+    /// 続いたセクタを、MAX_SECTORS ずつの要求で読む
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        self.check(lba, buf.len())?;
+        for (i, chunk) in buf.chunks_mut(MAX_SECTORS * BLOCK_SIZE).enumerate() {
+            let at = lba + (i * MAX_SECTORS) as u64;
+            self.start(RequestKind::Read, at, chunk.len() / BLOCK_SIZE, None);
+            self.wait()?;
+            self.take_data(chunk);
         }
-        self.start(RequestKind::Write, lba, Some(buf));
-        self.wait()
+        Ok(())
+    }
+
+    /// 続いたセクタに、MAX_SECTORS ずつの要求で書く
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        self.check(lba, buf.len())?;
+        for (i, chunk) in buf.chunks(MAX_SECTORS * BLOCK_SIZE).enumerate() {
+            let at = lba + (i * MAX_SECTORS) as u64;
+            self.start(
+                RequestKind::Write,
+                at,
+                chunk.len() / BLOCK_SIZE,
+                Some(chunk),
+            );
+            self.wait()?;
+        }
+        Ok(())
     }
 }
 
@@ -180,9 +226,9 @@ mod tests {
     use hal::mock::FakeMmio;
     use std::boxed::Box;
 
-    /// DMA に使う 4KiB(物理アドレスは 0x8000_0000 に見立てる)
+    /// DMA に使う領域(物理アドレスは 0x8000_0000 に見立てる)
     #[repr(align(4096))]
-    struct Page([u8; 4096]);
+    struct Page([u8; DMA_SIZE]);
     const PA: u64 = 0x8000_0000;
 
     fn device() -> (VirtioBlk<FakeMmio>, &'static mut Page) {
@@ -193,7 +239,7 @@ mod tests {
         mmio.queue_reads(QUEUE_NUM_MAX, &[16]);
         mmio.queue_reads(STATUS, &[STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK]);
         mmio.queue_reads(CONFIG, &[2048, 0]); // 容量 2048 セクタ(下位、上位)
-        let page = Box::leak(Box::new(Page([0; 4096])));
+        let page = Box::leak(Box::new(Page([0; DMA_SIZE])));
         let dev = unsafe { VirtioBlk::new(mmio, page.0.as_mut_ptr(), PA) }.unwrap();
         (dev, page)
     }
@@ -228,7 +274,7 @@ mod tests {
         mmio.queue_reads(MAGIC, &[0x7472_6976]);
         mmio.queue_reads(VERSION, &[2]);
         mmio.queue_reads(DEVICE_ID, &[1]); // ネットワーク
-        let page = Box::leak(Box::new(Page([0; 4096])));
+        let page = Box::leak(Box::new(Page([0; DMA_SIZE])));
         assert!(unsafe { VirtioBlk::new(mmio, page.0.as_mut_ptr(), PA) }.is_none());
     }
 
@@ -242,7 +288,7 @@ mod tests {
     #[test]
     fn a_read_request_is_a_chain_of_header_data_and_status() {
         let (mut dev, page) = device();
-        dev.start(RequestKind::Read, 7, None);
+        dev.start(RequestKind::Read, 7, 1, None);
         // ヘッダ:種類 0(読む)、セクタ 7
         assert_eq!(page.0[HEADER_OFFSET], 0);
         assert_eq!(u64_at(page, HEADER_OFFSET + 8), 7);
@@ -262,7 +308,7 @@ mod tests {
     #[test]
     fn poll_completes_when_the_device_advances_the_used_ring() {
         let (mut dev, page) = device();
-        dev.start(RequestKind::Read, 0, None);
+        dev.start(RequestKind::Read, 0, 1, None);
         assert_eq!(dev.poll(), None, "device has not answered yet");
         // デバイスのふり:データを書き、状態 0(成功)、used の idx を 1 にする
         page.0[DATA_OFFSET..DATA_OFFSET + 4].copy_from_slice(b"DISK");
@@ -275,9 +321,27 @@ mod tests {
     }
 
     #[test]
+    fn one_request_carries_many_sectors() {
+        let (mut dev, page) = device();
+        let data = std::vec![5u8; 8 * 512];
+        dev.start(RequestKind::Write, 100, 8, Some(&data));
+        assert_eq!(u64_at(page, HEADER_OFFSET + 8), 100);
+        // データの記述子の長さは 8 セクタ分
+        let len = u32::from_le_bytes(page.0[16 + 8..16 + 12].try_into().unwrap());
+        assert_eq!(len, 8 * 512);
+        assert_eq!(&page.0[DATA_OFFSET..DATA_OFFSET + 8 * 512], &data[..]);
+        // ディスクの終わりを越える要求は出さない
+        let mut buf = std::vec![0u8; 2 * 512];
+        assert_eq!(
+            dev.read_blocks(2047, &mut buf),
+            Err(hal::block::BlockError::OutOfRange)
+        );
+    }
+
+    #[test]
     fn a_failed_status_is_an_io_error() {
         let (mut dev, page) = device();
-        dev.start(RequestKind::Write, 3, Some(&[1u8; 512]));
+        dev.start(RequestKind::Write, 3, 1, Some(&[1u8; 512]));
         assert_eq!(page.0[HEADER_OFFSET], 1, "type OUT");
         assert_eq!(&page.0[DATA_OFFSET..DATA_OFFSET + 2], &[1, 1]);
         page.0[STATUS_OFFSET] = 1; // VIRTIO_BLK_S_IOERR
