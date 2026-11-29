@@ -296,23 +296,29 @@ fn build_stack(
     envp: &[&[u8]],
     random: [u8; 16],
 ) -> Result<u64, Errno> {
-    let mut top = STACK_TOP;
-    let mut push_bytes = |mem: &mut UserMemory, bytes: &[u8]| -> Result<u64, Errno> {
-        top -= bytes.len() as u64;
-        mem.copy_to_user(VirtAddr(top), bytes)?;
-        Ok(top)
-    };
-    let random_ptr = push_bytes(mem, &random)?;
-    let mut push_strings = |mem: &mut UserMemory, list: &[&[u8]]| -> Result<Vec<u64>, Errno> {
+    // Linux と同じ並べ方:一番上に 8 バイトの 0、その下に argv と envp の文字列を、argv[0] から順に
+    // 低い所から高い所へ続けて並べる(libuv の uv_setup_args などは、この並びを前提にする)。
+    // AT_RANDOM の 16 バイトは、文字列のさらに下
+    let strings: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum();
+    let mut at = STACK_TOP - 8 - strings as u64;
+    mem.copy_to_user(VirtAddr(STACK_TOP - 8), &[0; 8])?;
+    let mut put_strings = |mem: &mut UserMemory, list: &[&[u8]]| -> Result<Vec<u64>, Errno> {
         list.iter()
             .map(|s| {
-                push_bytes(mem, &[0])?;
-                push_bytes(mem, s)
+                let ptr = at;
+                mem.copy_to_user(VirtAddr(at), s)?;
+                mem.copy_to_user(VirtAddr(at + s.len() as u64), &[0])?;
+                at += s.len() as u64 + 1;
+                Ok(ptr)
             })
             .collect()
     };
-    let argv_ptrs = push_strings(mem, argv)?;
-    let envp_ptrs = push_strings(mem, envp)?;
+    let argv_ptrs = put_strings(mem, argv)?;
+    let envp_ptrs = put_strings(mem, envp)?;
+    let mut top = STACK_TOP - 8 - strings as u64;
+    top -= random.len() as u64;
+    mem.copy_to_user(VirtAddr(top), &random)?;
+    let random_ptr = top;
 
     let mut words: Vec<u64> = Vec::new();
     words.push(argv.len() as u64);
@@ -430,6 +436,13 @@ mod tests {
         let env0 = u64_at(&mut mem, sp + 32);
         assert_eq!(u64_at(&mut mem, sp + 40), 0);
         assert_eq!(mem.read_cstr(VirtAddr(env0), 64).unwrap(), b"HOME=/");
+        // 文字列は Linux と同じく、argv[0]、argv[1]、envp[0] の順に、低い所から続けて並ぶ
+        // (libuv の uv_setup_args は、argv[最後] + 長さ − argv[0] を書き換えてよい長さとみなす)
+        assert_eq!(argv1, argv0 + 4);
+        assert_eq!(env0, argv1 + 9);
+        // 一番上の 8 バイトは 0(Linux と同じ終わりの印)
+        assert!(env0 + 7 <= STACK_TOP - 8);
+        assert_eq!(u64_at(&mut mem, STACK_TOP - 8), 0);
 
         // 補助ベクタ(種類, 値)の組を AT_NULL まで読む
         let mut aux = std::collections::BTreeMap::new();
