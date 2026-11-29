@@ -79,6 +79,7 @@ pub mod nr {
     pub const GETITIMER: u64 = 102;
     pub const SETITIMER: u64 = 103;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const SIGALTSTACK: u64 = 132;
     pub const SCHED_SETSCHEDULER: u64 = 119;
@@ -325,6 +326,7 @@ table! {
     nr::GETITIMER, "getitimer", 2 => |p, a| result(misc::getitimer(p, a[0], a[1]));
     nr::SETITIMER, "setitimer", 3 => |p, a| result(misc::setitimer(p, a[0], a[1], a[2]));
     nr::CLOCK_GETTIME, "clock_gettime", 2 => |p, a| result(misc::clock_gettime(p, a[0], a[1]));
+    nr::CLOCK_GETRES, "clock_getres", 2 => |p, a| result(misc::clock_getres(p, a[0], a[1]));
     nr::CLOCK_NANOSLEEP, "clock_nanosleep", 4
         => |p, a| result(time::clock_nanosleep(p, a[0], a[1], a[2]));
     nr::SCHED_SETSCHEDULER, "sched_setscheduler", 3

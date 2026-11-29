@@ -63,6 +63,7 @@
 | 102 | `getitimer` | 2 |
 | 103 | `setitimer` | 3 |
 | 113 | `clock_gettime` | 2 |
+| 114 | `clock_getres` | 2 |
 | 115 | `clock_nanosleep` | 4 |
 | 119 | `sched_setscheduler` | 3 |
 | 120 | `sched_getscheduler` | 1 |
@@ -128,4 +129,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 122 個
+合計 123 個

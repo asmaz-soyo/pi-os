@@ -270,6 +270,28 @@ fn clock_gettime_writes_a_timespec() {
 }
 
 #[test]
+fn clock_getres_reports_one_nanosecond_for_the_clocks_it_knows() {
+    // Pi-OS の時計はどれもカウンタから作るので、細かさは 1ns(Linux の高分解能の時計と同じ)
+    let (mut p, _) = process();
+    for clock in [0u64, 1, 4, 7] {
+        assert_eq!(
+            call(&mut p, nr::CLOCK_GETRES, [clock, SCRATCH, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            get(&mut p, SCRATCH, 16),
+            [0u64.to_le_bytes(), 1u64.to_le_bytes()].concat()
+        );
+    }
+    // 結果の場所が NULL でもよい(時計があるかの確かめ)。知らない時計は EINVAL
+    assert_eq!(call(&mut p, nr::CLOCK_GETRES, [1, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut p, nr::CLOCK_GETRES, [99, SCRATCH, 0, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+}
+
+#[test]
 fn getrandom_fills_the_buffer() {
     let (mut p, _) = process();
     assert_eq!(call(&mut p, nr::GETRANDOM, [SCRATCH, 64, 0, 0, 0, 0]), 64);

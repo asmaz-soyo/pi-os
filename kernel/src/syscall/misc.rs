@@ -33,6 +33,25 @@ pub fn clock_gettime(p: &mut Process, clock: u64, ts: u64) -> Result<u64, Errno>
     Ok(0)
 }
 
+/// clock_getres(clock, res):時計の細かさ。どの時計もカウンタから作るので 1ns。`res` は NULL でもよい
+pub fn clock_getres(p: &mut Process, clock: u64, res: u64) -> Result<u64, Errno> {
+    match clock {
+        CLOCK_REALTIME
+        | CLOCK_REALTIME_COARSE
+        | CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_BOOTTIME
+        | CLOCK_PROCESS_CPUTIME_ID => {}
+        _ => return Err(Errno::EINVAL),
+    }
+    if res != 0 {
+        let b = [0u64.to_le_bytes(), 1u64.to_le_bytes()].concat();
+        p.mem.copy_to_user(VirtAddr(res), &b)?;
+    }
+    Ok(0)
+}
+
 /// sched_getaffinity(pid, size, mask):CPU 0 だけ。
 pub fn sched_getaffinity(p: &mut Process, size: u64, mask: u64) -> Result<u64, Errno> {
     if size < 8 {
