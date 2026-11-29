@@ -158,6 +158,32 @@ pub fn capget(p: &mut Process, header: u64, data: u64) -> Result<u64, Errno> {
     Ok(0)
 }
 
+/// getgroups(size, list):補助グループ。`size` が 0 なら数だけ返す。入りきらなければ EINVAL
+pub fn getgroups(p: &mut Process, size: u64, list: u64) -> Result<u64, Errno> {
+    let n = p.cred.groups.len() as u64;
+    if size == 0 {
+        return Ok(n);
+    }
+    if size < n {
+        return Err(Errno::EINVAL);
+    }
+    let bytes: alloc::vec::Vec<u8> = p.cred.groups.iter().flat_map(|g| g.to_le_bytes()).collect();
+    p.mem.copy_to_user(VirtAddr(list), &bytes)?;
+    Ok(n)
+}
+
+/// getrusage(who, usage):`struct rusage`(144 バイト)。CPU の時間や数はまだ数えていないので、全部 0
+pub fn getrusage(p: &mut Process, who: u64, usage: u64) -> Result<u64, Errno> {
+    const RUSAGE_SELF: i64 = 0;
+    const RUSAGE_CHILDREN: i64 = -1;
+    const RUSAGE_THREAD: i64 = 1;
+    if ![RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD].contains(&(who as i32 as i64)) {
+        return Err(Errno::EINVAL);
+    }
+    p.mem.copy_to_user(VirtAddr(usage), &[0u8; 144])?;
+    Ok(0)
+}
+
 /// prctl(option, arg2, ...):今は PR_SET_NAME(プロセスの名前を変える。/proc の Name に出る)だけ。
 pub fn prctl(p: &mut Process, option: u64, arg: u64) -> Result<u64, Errno> {
     const PR_SET_NAME: u64 = 15;

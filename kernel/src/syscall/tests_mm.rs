@@ -687,3 +687,50 @@ fn capget_gives_root_every_capability_and_others_none() {
     );
     assert_eq!(get(&mut p, SCRATCH + 0x100, 24), [0u8; 24]);
 }
+
+#[test]
+fn getgroups_lists_the_supplementary_groups() {
+    let (mut p, _) = process();
+    p.cred.groups = std::vec![10, 20];
+    // 大きさ 0 なら数だけ
+    assert_eq!(call(&mut p, nr::GETGROUPS, [0, 0, 0, 0, 0, 0]), 2);
+    assert_eq!(call(&mut p, nr::GETGROUPS, [8, SCRATCH, 0, 0, 0, 0]), 2);
+    assert_eq!(
+        get(&mut p, SCRATCH, 8),
+        [10u32.to_le_bytes(), 20u32.to_le_bytes()].concat()
+    );
+    // 入りきらなければ EINVAL
+    assert_eq!(
+        call(&mut p, nr::GETGROUPS, [1, SCRATCH, 0, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn getrusage_fills_struct_rusage() {
+    // CPU の時間はまだ数えていないので 0。中身(144 バイト)は書く
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, &[0xff; 144]);
+    for who in [0u64, -1i64 as u64, 1] {
+        assert_eq!(call(&mut p, nr::GETRUSAGE, [who, SCRATCH, 0, 0, 0, 0]), 0);
+        assert_eq!(get(&mut p, SCRATCH, 144), [0u8; 144]);
+    }
+    assert_eq!(
+        call(&mut p, nr::GETRUSAGE, [5, SCRATCH, 0, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn io_uring_is_not_provided() {
+    // io_uring はない(Linux で io_uring を入れずにビルドしたのと同じ ENOSYS)。libuv は古いやり方に戻る
+    let (mut p, _) = process();
+    assert_eq!(
+        call(&mut p, nr::IO_URING_SETUP, [8, SCRATCH, 0, 0, 0, 0]),
+        err(Errno::ENOSYS)
+    );
+    assert!(
+        crate::syscall::lookup(nr::IO_URING_SETUP).is_some(),
+        "known, not unimplemented"
+    );
+}

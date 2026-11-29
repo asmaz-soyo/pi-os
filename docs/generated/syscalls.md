@@ -85,9 +85,11 @@
 | 155 | `getpgid` | 1 |
 | 156 | `getsid` | 1 |
 | 157 | `setsid` | 0 |
+| 158 | `getgroups` | 2 |
 | 160 | `uname` | 1 |
 | 163 | `getrlimit` | 2 |
 | 164 | `setrlimit` | 2 |
+| 165 | `getrusage` | 2 |
 | 166 | `umask` | 1 |
 | 167 | `prctl` | 5 |
 | 172 | `getpid` | 0 |
@@ -129,7 +131,8 @@
 | 279 | `memfd_create` | 2 |
 | 285 | `copy_file_range` | 6 |
 | 291 | `statx` | 5 |
+| 425 | `io_uring_setup` | 2 |
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 126 個
+合計 129 個

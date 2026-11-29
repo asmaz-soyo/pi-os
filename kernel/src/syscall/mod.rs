@@ -97,6 +97,7 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGPENDING: u64 = 136;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const GETGROUPS: u64 = 158;
     pub const UNAME: u64 = 160;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
@@ -104,6 +105,7 @@ pub mod nr {
     pub const SETSID: u64 = 157;
     pub const GETRLIMIT: u64 = 163;
     pub const SETRLIMIT: u64 = 164;
+    pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
     pub const PRCTL: u64 = 167;
     pub const GETPID: u64 = 172;
@@ -145,6 +147,7 @@ pub mod nr {
     pub const MEMFD_CREATE: u64 = 279;
     pub const COPY_FILE_RANGE: u64 = 285;
     pub const STATX: u64 = 291;
+    pub const IO_URING_SETUP: u64 = 425;
     pub const PIDFD_OPEN: u64 = 434;
     pub const OPENAT2: u64 = 437;
 }
@@ -360,9 +363,11 @@ table! {
     nr::GETPGID, "getpgid", 1 => |p, a| result(proc::getpgid(p, a[0]));
     nr::GETSID, "getsid", 1 => |p, a| result(proc::getsid(p, a[0]));
     nr::SETSID, "setsid", 0 => |p, _a| result(proc::setsid(p));
+    nr::GETGROUPS, "getgroups", 2 => |p, a| result(misc::getgroups(p, a[0], a[1]));
     nr::UNAME, "uname", 1 => |p, a| result(misc::uname(p, a[0]));
     nr::GETRLIMIT, "getrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], 0, a[1]));
     nr::SETRLIMIT, "setrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], a[1], 0));
+    nr::GETRUSAGE, "getrusage", 2 => |p, a| result(misc::getrusage(p, a[0], a[1]));
     nr::UMASK, "umask", 1 => |p, a| {
         let old = p.umask();
         p.set_umask(a[0] as u32 & 0o777);
@@ -412,6 +417,8 @@ table! {
     nr::MEMFD_CREATE, "memfd_create", 2 => |p, a| result(fs::memfd_create(p, a[0], a[1]));
     nr::COPY_FILE_RANGE, "copy_file_range", 6 => |p, a| result(fs::copy_file_range(p, a));
     nr::STATX, "statx", 5 => |p, a| result(fs::statx(p, a[0], a[1], a[2], a[3], a[4]));
+    // io_uring は作らない(Linux で入れずにビルドしたカーネルと同じ ENOSYS。libuv は epoll に戻る)
+    nr::IO_URING_SETUP, "io_uring_setup", 2 => |p, a| Action::Return(crate::Errno::ENOSYS.as_syscall_return());
     nr::PIDFD_OPEN, "pidfd_open", 2 => |p, a| result(proc::pidfd_open(p, a[0], a[1]));
     nr::OPENAT2, "openat2", 4 => |p, a| result(fs::openat2(p, a[0], a[1], a[2], a[3]));
 }
