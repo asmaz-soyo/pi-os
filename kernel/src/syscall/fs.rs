@@ -36,7 +36,7 @@ fn path_arg(p: &mut Process, dirfd: u64, ptr: u64) -> Result<alloc::string::Stri
     }
     // dirfd は int:上位 32 ビットは見ない(int の -100 が 0x0000_0000_ffff_ff9c で届くことがある)
     if path.starts_with('/') || dirfd as i32 as i64 == AT_FDCWD {
-        return Ok(vfs::normalize(&p.cwd, path));
+        return Ok(vfs::normalize(&p.cwd(), path));
     }
     // 相対パスは、ディレクトリの fd を開いたときのパスを基準にする
     let base = dir_of(p, dirfd)?;
@@ -47,7 +47,7 @@ fn path_arg(p: &mut Process, dirfd: u64, ptr: u64) -> Result<alloc::string::Stri
 fn dir_of(p: &Process, dirfd: u64) -> Result<alloc::string::String, Errno> {
     // dirfd は int:上位 32 ビットは見ない
     if dirfd as i32 as i64 == AT_FDCWD {
-        return Ok(p.cwd.clone());
+        return Ok(p.cwd());
     }
     let dir = p.fds.get(dirfd as u32 as u64)?;
     if dir.file.stat().kind != FileKind::Directory {
@@ -87,7 +87,7 @@ fn open_path(
             if let Ok(dir) = p.vfs.lookup(&parent) {
                 p.cred.check(&dir.stat(), Access::WRITE | Access::EXEC)?;
             }
-            let file = p.vfs.create(&path, mode as u32 & 0o7777 & !p.umask)?;
+            let file = p.vfs.create(&path, mode as u32 & 0o7777 & !p.umask())?;
             own_new(p, &*file, &path)?;
             file
         }
@@ -244,7 +244,7 @@ const AT_REMOVEDIR: u64 = 0x200;
 /// mkdirat(dirfd, path, mode)
 pub fn mkdirat(p: &mut Process, dirfd: u64, path: u64, mode: u64) -> Result<u64, Errno> {
     let path = path_arg(p, dirfd, path)?;
-    p.vfs.mkdir(&path, mode as u32 & 0o7777 & !p.umask)?;
+    p.vfs.mkdir(&path, mode as u32 & 0o7777 & !p.umask())?;
     own_new(p, &*p.vfs.lookup_nofollow(&path)?, &path)?;
     Ok(0)
 }
@@ -736,7 +736,7 @@ pub fn ioctl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno>
 
 /// getcwd(buf, size)。戻り値は NUL を含む長さ。
 pub fn getcwd(p: &mut Process, buf: u64, size: u64) -> Result<u64, Errno> {
-    let mut bytes = p.cwd.clone().into_bytes();
+    let mut bytes = p.cwd().into_bytes();
     bytes.push(0);
     if bytes.len() as u64 > size {
         return Err(Errno::ERANGE);
@@ -945,7 +945,7 @@ pub fn mknodat(p: &mut Process, dirfd: u64, path: u64, mode: u64) -> Result<u64,
     let path = path_arg(p, dirfd, path)?;
     let dir = p.vfs.lookup(&vfs::normalize(&path, ".."))?;
     p.cred.check(&dir.stat(), Access::WRITE | Access::EXEC)?;
-    let perm = mode as u32 & 0o7777 & !p.umask;
+    let perm = mode as u32 & 0o7777 & !p.umask();
     match mode & S_IFMT {
         S_IFIFO => p.vfs.mknod(&path, FileKind::Fifo, perm)?,
         S_IFSOCK => p.vfs.mknod(&path, FileKind::Socket, perm)?,
@@ -968,7 +968,7 @@ pub fn fchdir(p: &mut Process, fd: u64) -> Result<u64, Errno> {
         return Err(Errno::ENOTDIR);
     }
     p.cred.check(&f.file.stat(), Access::EXEC)?;
-    p.cwd = f.path.clone().ok_or(Errno::ENOTDIR)?;
+    p.set_cwd(f.path.clone().ok_or(Errno::ENOTDIR)?);
     Ok(0)
 }
 
@@ -996,7 +996,7 @@ pub fn chdir(p: &mut Process, path: u64) -> Result<u64, Errno> {
         return Err(Errno::ENOTDIR);
     }
     p.cred.check(&st, Access::EXEC)?;
-    p.cwd = path;
+    p.set_cwd(path);
     Ok(0)
 }
 

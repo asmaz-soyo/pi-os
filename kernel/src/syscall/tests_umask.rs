@@ -68,5 +68,5 @@ fn a_forked_child_inherits_the_umask() {
     let (mut p, _) = process();
     call(&mut p, nr::UMASK, [0o077, 0, 0, 0, 0, 0]);
     let child = p.fork().unwrap();
-    assert_eq!(child.umask, 0o077);
+    assert_eq!(child.umask(), 0o077);
 }

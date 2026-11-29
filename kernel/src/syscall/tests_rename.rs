@@ -58,7 +58,7 @@ fn a_file_is_renamed_and_moved() {
     assert!(!exists(&mut p, b"/tmp/a"));
     assert_eq!(read_file(&mut p, b"/tmp/b"), b"hello");
     // 別のディレクトリへ移す。相対パスは cwd から
-    p.cwd = alloc::string::String::from("/tmp");
+    p.set_cwd(alloc::string::String::from("/tmp"));
     assert_eq!(rename(&mut p, b"b", b"d/c"), 0);
     assert_eq!(read_file(&mut p, b"/tmp/d/c"), b"hello");
     // 同じ名前への rename は何もしない

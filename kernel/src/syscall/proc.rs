@@ -28,7 +28,7 @@ const CLONE_PARENT_SETTID: u64 = 0x100000;
 const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 const CLONE_DETACHED: u64 = 0x400000;
 const CLONE_CHILD_SETTID: u64 = 0x1000000;
-/// スレッドを作るときに受け付けるフラグ(CLONE_FS と CLONE_SYSVSEM は受け付けるだけで、まだ共有しない)
+/// スレッドを作るときに受け付けるフラグ(CLONE_SYSVSEM は受け付けるだけ)
 const THREAD_ALLOWED: u64 = CLONE_VM
     | CLONE_FS
     | CLONE_FILES
@@ -59,6 +59,10 @@ pub fn clone(p: &mut Process, flags: u64, newsp: u64, ptid: u64, tls: u64, ctid:
             return fail(Errno::EINVAL);
         }
         let mut child = p.thread();
+        // CLONE_FS がなければ、今のディレクトリと umask は写し(あるなら共有のまま)
+        if flags & CLONE_FS == 0 {
+            child.unshare_fs();
+        }
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.clear_child_tid = ctid;
         }
@@ -137,7 +141,7 @@ fn shebang(image: &[u8]) -> Option<(String, Option<String>)> {
 fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, u64), Errno> {
     let raw = p.mem.read_cstr(VirtAddr(path), 4096)?;
     let mut path = crate::fs::vfs::normalize(
-        &p.cwd,
+        &p.cwd(),
         core::str::from_utf8(&raw).map_err(|_| Errno::EINVAL)?,
     );
     let mut argv = string_array(p, argv)?;

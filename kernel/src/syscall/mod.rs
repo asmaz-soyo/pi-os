@@ -350,8 +350,8 @@ table! {
     nr::GETRLIMIT, "getrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], 0, a[1]));
     nr::SETRLIMIT, "setrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], a[1], 0));
     nr::UMASK, "umask", 1 => |p, a| {
-        let old = p.umask;
-        p.umask = a[0] as u32 & 0o777;
+        let old = p.umask();
+        p.set_umask(a[0] as u32 & 0o777);
         Action::Return(old as u64)
     };
     nr::PRCTL, "prctl", 5 => |p, a| result(misc::prctl(p, a[0], a[1]));

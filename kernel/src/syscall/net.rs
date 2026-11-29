@@ -71,11 +71,11 @@ struct ProcessNamespace<'a>(&'a mut Process);
 impl Namespace for ProcessNamespace<'_> {
     fn create_socket(&mut self, path: &str) -> Result<(u64, u64), Errno> {
         let p = &mut *self.0;
-        let path = vfs::normalize(&p.cwd, path);
+        let path = vfs::normalize(&p.cwd(), path);
         let dir = p.vfs.lookup(&vfs::normalize(&path, ".."))?;
         p.cred.check(&dir.stat(), Access::WRITE | Access::EXEC)?;
         p.vfs
-            .mknod(&path, FileKind::Socket, 0o777 & !p.umask)
+            .mknod(&path, FileKind::Socket, 0o777 & !p.umask())
             .map_err(|e| {
                 if e == Errno::EEXIST {
                     Errno::EADDRINUSE
@@ -90,7 +90,7 @@ impl Namespace for ProcessNamespace<'_> {
 
     fn find_socket(&mut self, path: &str) -> Result<(u64, u64), Errno> {
         let p = &mut *self.0;
-        let path = vfs::normalize(&p.cwd, path);
+        let path = vfs::normalize(&p.cwd(), path);
         let st = p.vfs.lookup(&path)?.stat();
         if st.kind != FileKind::Socket {
             return Err(Errno::ECONNREFUSED);
@@ -101,7 +101,7 @@ impl Namespace for ProcessNamespace<'_> {
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        let path = vfs::normalize(&self.0.cwd, path);
+        let path = vfs::normalize(&self.0.cwd(), path);
         self.0.vfs.lookup_nofollow(&path).is_ok()
     }
 }

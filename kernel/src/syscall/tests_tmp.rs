@@ -238,7 +238,7 @@ fn dirfd_is_read_as_a_32_bit_int() {
     // int の AT_FDCWD(-100)は、上位 32 ビットが 0 のまま届くことがある(musl の syscall() 経由)
     let (mut p, _) = process();
     let at_fdcwd_zero_extended = 0xffff_ff9c_u64;
-    p.cwd = alloc::string::String::from("/tmp");
+    p.set_cwd(alloc::string::String::from("/tmp"));
     put(&mut p, SCRATCH, b"sub\0");
     assert_eq!(
         call(

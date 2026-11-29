@@ -158,7 +158,7 @@ fn execve_records_the_program_file_for_proc_self_exe() {
     assert_eq!(exe_after(b"/bin/script", |_| {}).exe, "/bin/tiny");
     let mut p = exe_after(b"link", |p| {
         p.vfs.symlink("/bin/tiny", "/tmp/link").unwrap();
-        p.cwd = std::string::String::from("/tmp");
+        p.set_cwd(std::string::String::from("/tmp"));
     });
     assert_eq!(p.exe, "/bin/tiny");
     // fork とスレッドは受け継ぐ
@@ -221,7 +221,7 @@ fn chdir_changes_the_working_directory_for_relative_paths() {
     );
     put(&mut p, SCRATCH + 0x200, b"..\0");
     assert_eq!(call(&mut p, nr::CHDIR, [SCRATCH + 0x200, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(p.cwd, "/");
+    assert_eq!(p.cwd(), "/");
 }
 
 #[test]
@@ -559,4 +559,41 @@ fn a_child_forked_by_a_thread_belongs_to_the_process() {
     let status = SCRATCH + 0x100;
     assert_eq!(call(&mut leader, nr::WAIT4, [502, status, 0, 0, 0, 0]), 502);
     assert_eq!(get(&mut leader, status, 4), (4u32 << 8).to_le_bytes());
+}
+
+/// clone で作った子(スレッドか fork)を取り出す
+fn clone_with(p: &mut crate::process::Process, flags: u64) -> crate::process::Process {
+    match dispatch(p, nr::CLONE, [flags, 0x7000_0000, 0, 0, 0, 0]) {
+        Action::Fork { child, .. } => *child,
+        other => panic!("expected a child, got {other:?}"),
+    }
+}
+
+fn cwd_of(p: &mut crate::process::Process) -> std::vec::Vec<u8> {
+    let n = call(p, nr::GETCWD, [SCRATCH + 0x600, 64, 0, 0, 0, 0]) as usize;
+    get(p, SCRATCH + 0x600, n - 1)
+}
+
+#[test]
+fn clone_fs_threads_share_the_working_directory_and_umask() {
+    // pthread_create は CLONE_FS を付ける:どのスレッドが chdir しても、プロセス全体の cwd が変わる
+    const THREAD: u64 = 0x100 | 0x400 | 0x800 | 0x10000; // VM | FILES | SIGHAND | THREAD
+    const CLONE_FS: u64 = 0x200;
+    let (mut a, _) = process();
+    let mut b = clone_with(&mut a, THREAD | CLONE_FS);
+    put(&mut b, SCRATCH + 0x200, b"/etc\0");
+    assert_eq!(call(&mut b, nr::CHDIR, [SCRATCH + 0x200, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(cwd_of(&mut a), b"/etc");
+    call(&mut a, nr::UMASK, [0o077, 0, 0, 0, 0, 0]);
+    assert_eq!(call(&mut b, nr::UMASK, [0o022, 0, 0, 0, 0, 0]), 0o077);
+    // CLONE_FS なしのスレッドは、作ったときの写しを持つ
+    let mut c = clone_with(&mut a, THREAD);
+    put(&mut c, SCRATCH + 0x200, b"/\0");
+    call(&mut c, nr::CHDIR, [SCRATCH + 0x200, 0, 0, 0, 0, 0]);
+    assert_eq!(cwd_of(&mut a), b"/etc");
+    // fork した子も別
+    let mut d = fork(&mut a);
+    call(&mut d, nr::CHDIR, [SCRATCH + 0x200, 0, 0, 0, 0, 0]);
+    assert_eq!(cwd_of(&mut a), b"/etc");
+    assert_eq!(cwd_of(&mut b), b"/etc");
 }

@@ -88,7 +88,7 @@ fn fchdir_moves_to_an_open_directory() {
     let (mut p, _) = process();
     let d = open(&mut p, b"/etc", O_DIRECTORY);
     assert_eq!(call(&mut p, nr::FCHDIR, [d, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(p.cwd, "/etc");
+    assert_eq!(p.cwd(), "/etc");
     let f = open(&mut p, b"/etc/motd", O_RDONLY);
     assert_eq!(
         call(&mut p, nr::FCHDIR, [f, 0, 0, 0, 0, 0]),

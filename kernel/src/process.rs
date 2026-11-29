@@ -68,7 +68,8 @@ pub struct Process {
     /// プログラムの入口と初期スタック
     pub entry: Loaded,
     pub fds: FdTable,
-    pub cwd: String,
+    /// 今のディレクトリと umask(CLONE_FS のスレッドどうしで共有する)
+    fs: Arc<SpinLock<FsInfo>>,
     pub vfs: Arc<Vfs>,
     /// 誰として動いているか(ADR-0005)
     pub cred: Credentials,
@@ -84,8 +85,6 @@ pub struct Process {
     pub restart: Option<(u64, u64)>,
     /// リアルタイム優先度(0 = 通常 SCHED_OTHER、1〜99 = SCHED_FIFO)
     pub rt_priority: u8,
-    /// 作るときに消す権限のビット(umask)
-    pub umask: u32,
     /// 資源の上限(スレッドで共有する。fork は写す)
     pub rlimits: Arc<SpinLock<crate::rlimit::Limits>>,
     /// vfork の子なら、親が待っている印。execve でメモリが替わるか、終わって捨てられると親を起こす
@@ -135,7 +134,37 @@ impl Drop for VforkRelease {
     }
 }
 
+/// 今のディレクトリと umask(Linux の fs_struct)
+#[derive(Clone)]
+pub struct FsInfo {
+    pub cwd: String,
+    pub umask: u32,
+}
+
 impl Process {
+    /// 今のディレクトリ(絶対パス)
+    pub fn cwd(&self) -> String {
+        self.fs.lock().cwd.clone()
+    }
+
+    pub fn set_cwd(&self, cwd: String) {
+        self.fs.lock().cwd = cwd;
+    }
+
+    pub fn umask(&self) -> u32 {
+        self.fs.lock().umask
+    }
+
+    pub fn set_umask(&self, umask: u32) {
+        self.fs.lock().umask = umask;
+    }
+
+    /// 今のディレクトリと umask を、ほかのスレッドと共有せず、自分だけの写しにする(CLONE_FS なし)
+    pub fn unshare_fs(&mut self) {
+        let copy = self.fs.lock().clone();
+        self.fs = Arc::new(SpinLock::new(copy));
+    }
+
     /// `stdio` を fd 0, 1, 2(標準入力・出力・エラー出力)にしたプロセスを作る。
     pub fn new(mut mem: UserMemory, entry: Loaded, vfs: Arc<Vfs>, stdio: Arc<dyn File>) -> Self {
         mem.set_brk(entry.brk);
@@ -156,7 +185,10 @@ impl Process {
             mem,
             entry,
             fds,
-            cwd: String::from("/"),
+            fs: Arc::new(SpinLock::new(FsInfo {
+                cwd: String::from("/"),
+                umask: 0o022,
+            })),
             vfs,
             cred: Credentials::root(),
             sig_actions: Arc::new(SpinLock::new(crate::signal::Actions::default())),
@@ -165,7 +197,6 @@ impl Process {
             saved_mask: None,
             restart: None,
             rt_priority: 0,
-            umask: 0o022,
             rlimits: Arc::new(SpinLock::new(crate::rlimit::Limits::default())),
             vfork_release: None,
         }
@@ -192,7 +223,7 @@ impl Process {
             mem: self.mem.share(),
             entry: self.entry,
             fds: self.fds.share(),
-            cwd: self.cwd.clone(),
+            fs: self.fs.clone(), // CLONE_FS:共有する(clone が写しに変えることもある)
             vfs: self.vfs.clone(),
             sig_actions: self.sig_actions.clone(),
             sig_blocked: self.sig_blocked,
@@ -201,7 +232,6 @@ impl Process {
             restart: None,
             cred: self.cred.clone(),
             rt_priority: self.rt_priority,
-            umask: self.umask,
             rlimits: self.rlimits.clone(),
             vfork_release: None,
         }
@@ -240,7 +270,7 @@ impl Process {
             mem,
             entry: self.entry,
             fds: self.fds.clone(),
-            cwd: self.cwd.clone(),
+            fs: Arc::new(SpinLock::new(self.fs.lock().clone())), // fork:写す
             vfs: self.vfs.clone(),
             sig_actions: Arc::new(SpinLock::new(self.sig_actions.lock().clone())),
             sig_blocked: self.sig_blocked,
@@ -249,7 +279,6 @@ impl Process {
             restart: None,
             cred: self.cred.clone(),
             rt_priority: self.rt_priority,
-            umask: self.umask,
             rlimits: Arc::new(SpinLock::new(self.rlimits.lock().clone())),
             vfork_release: None,
         }
@@ -674,7 +703,7 @@ mod tests {
         let (p, _) = process();
         table.insert(5, p);
         assert_eq!(
-            table.with(5, |p| p.cwd.clone()),
+            table.with(5, |p| p.cwd()),
             Some(alloc::string::String::from("/"))
         );
         assert_eq!(table.with(6, |_| ()), None);
@@ -697,11 +726,11 @@ mod tests {
         let table = ProcessTable::new();
         let (p, _) = process();
         table.insert(1, p);
-        let mut p = table.take(1).unwrap();
+        let p = table.take(1).unwrap();
         assert!(!table.contains(1));
-        p.cwd = alloc::string::String::from("/etc");
+        p.set_cwd(alloc::string::String::from("/etc"));
         table.put_back(1, p);
-        assert_eq!(table.with(1, |p| p.cwd.clone()).unwrap(), "/etc");
+        assert_eq!(table.with(1, |p| p.cwd()).unwrap(), "/etc");
     }
 
     #[test]
