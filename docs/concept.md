@@ -5,6 +5,8 @@ Pi-OS は、Raspberry Pi 3B 向けの Rust 製の学習用カーネル。
 - **軸**:OS を作りながら、OS の仕組みを学ぶ。作る過程(1ステップ=1コミット)と中身(学習ノート)を後から追えるようにする
 - **観察できるカーネル**:システムコール、VFS、割り込みなどの動きをトレースして見られるようにする
 - **Linux 互換**:musl で静的リンクしたプログラムを無改造で動かす
-- **フェーズ1のゴール**:自作 OS 上で `qjs hello.js` を実行し、UART に「Hello from JS」と出す
+- **フェーズ1のゴール**:自作 OS 上で `qjs hello.js` を実行し、UART に「Hello from JS」と出す(2026-11-20 達成)
+- **フェーズ2のゴール**:Node.js と OS 上の npm(2026-11-29 達成、QEMU)
+- **フェーズ3のゴール(案)**:実機の Pi 3B で、SD カードから `node` と `npm` を動かす
 
 詳しい計画は [plan.md](plan.md)、構造は [architecture.md](architecture.md) を参照。

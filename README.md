@@ -39,7 +39,7 @@ init: /bin/sh exited with status 0
 
 フェーズ1のゴール(自作 OS 上で `qjs hello.js` が「Hello from JS」を出す)は、QEMU で達成した。
 
-フェーズ2で、ほかにもこんなことができるようになった(QEMU virt。くわしくは `docs/notes/p2-*.md`):
+フェーズ2(計画の最終目標の Node.js と npm まで)で、ほかにもこんなことができるようになった(QEMU virt。くわしくは `docs/notes/p2-*.md`):
 
 | 見られるもの | 試し方 |
 | --- | --- |
@@ -50,6 +50,9 @@ init: /bin/sh exited with status 0
 | 眠っているか(待ち行列) | `cat /proc/<番号>/status` の `State` |
 | スレッド(pthread、Rust) | `threads`、`rthreads` |
 | シグナル | `signals`、`sigwait`、`sleep 30 & kill $!`、`sleep 1 & wait $!` |
+| uv(PyPI からのインストール、uv が配る Python) | `uv init`、`uv add`、`uv run python`(`docs/notes/p2-89` から) |
+| txiki.js(QuickJS + libuv) | `tjs`(`cargo xtask` が取ってきてビルドする。`docs/notes/p2-123-txiki.md`) |
+| Node.js と npm | `node`、`npm init`、`npm install`(Node.js は手でビルドして `target/node/` に置く。`user/third_party/node/README.md`、`docs/notes/p2-126-npm.md`) |
 
 ## 必要なもの
 
