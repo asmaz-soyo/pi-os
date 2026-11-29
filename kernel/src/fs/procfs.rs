@@ -62,9 +62,11 @@ impl File for ProcDir {
     }
 }
 
-/// 指す先をその場で決めるシンボリックリンク(`/proc/<pid>/exe`)
+/// 指す先をその場で決めるシンボリックリンク(`/proc/<pid>/exe`、`/proc/self`)
 struct ProcLink {
     target: String,
+    /// マジックリンク(/proc/<pid>/exe:カーネルが指す先を決める)か、普通のリンク(/proc/self)か
+    magic: bool,
 }
 
 impl File for ProcLink {
@@ -80,9 +82,9 @@ impl File for ProcLink {
         }
     }
 
-    /// /proc/<pid>/exe はマジックリンク(カーネルが指す先を決める)
+    /// /proc/<pid>/exe はマジックリンク(カーネルが指す先を決める)。/proc/self は普通のリンク
     fn is_magic_link(&self) -> bool {
-        true
+        self.magic
     }
 
     fn readlink(&self) -> Result<String, Errno> {
@@ -170,12 +172,22 @@ fn unimplemented() -> String {
     text
 }
 
-/// `/self` を今のプロセスの番号に置き換える
+/// 今のプロセス(スレッドのグループ)の番号。/proc/self が指す先
+fn self_pid() -> crate::process::Pid {
+    let tid = crate::sched::current();
+    PROCESSES.group_of(tid).unwrap_or(tid)
+}
+
+/// `/self/…` を今のプロセスの番号に、`/thread-self/…` を今のスレッドの番号に置き換える
+/// (VFS はリンクをたどるので、ふつうはここに来ない。ファイルシステムを直接引いたとき用)
 fn resolve_self(path: &str) -> String {
-    match path.strip_prefix("/self") {
-        Some(rest) => format!("/{}{rest}", crate::sched::current()),
-        None => String::from(path),
+    if let Some(rest) = path.strip_prefix("/self/") {
+        return format!("/{}/{rest}", self_pid());
     }
+    if let Some(rest) = path.strip_prefix("/thread-self/") {
+        return format!("/{}/{rest}", crate::sched::current());
+    }
+    String::from(path)
 }
 
 fn find(pid: crate::process::Pid) -> Option<(crate::process::Pid, String)> {
@@ -278,6 +290,15 @@ impl FileSystem for Procfs {
             "/" | "/pios" | "/pios/net" | "/sys" | "/sys/net" | "/sys/net/pios" => {
                 Ok(Arc::new(ProcDir))
             }
+            // Linux と同じく、今のプロセス(とスレッド)の番号を指すシンボリックリンク
+            "/self" => Ok(Arc::new(ProcLink {
+                target: format!("{}", self_pid()),
+                magic: false,
+            })),
+            "/thread-self" => Ok(Arc::new(ProcLink {
+                target: format!("{}", crate::sched::current()),
+                magic: false,
+            })),
             "/sys/net/pios/tcp" => Ok(Arc::new(SysFile {
                 get: crate::net::inet::default_tcp,
                 set: crate::net::inet::set_default_tcp,
@@ -311,6 +332,7 @@ impl FileSystem for Procfs {
                     }
                     Some("exe") => Ok(Arc::new(ProcLink {
                         target: PROCESSES.exe_of(pid).ok_or(Errno::ENOENT)?,
+                        magic: true,
                     })),
                     Some(_) => Err(Errno::ENOENT),
                 }
@@ -328,7 +350,8 @@ impl FileSystem for Procfs {
                         .map(|n| entry(n, FileKind::Regular))
                         .collect();
                 entries.push(entry("pios", FileKind::Directory));
-                entries.push(entry("self", FileKind::Directory));
+                entries.push(entry("self", FileKind::Symlink));
+                entries.push(entry("thread-self", FileKind::Symlink));
                 entries.push(entry("sys", FileKind::Directory));
                 for (pid, _, _) in PROCESSES.infos() {
                     entries.push(entry(&format!("{pid}"), FileKind::Directory));
