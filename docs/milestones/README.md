@@ -39,4 +39,4 @@
 | 待ち行列(眠って待つ。パイプ、ソケット、poll / epoll、wait4、端末の受信割り込み) | 完了(raspi3 の端末は 10ms ごとの確認、virtio-blk はポーリングのまま) | (未) |
 | スレッドと futex(musl の pthread、Rust の std::thread。ADR-0009) | 完了(CLONE_FS はまだ) | (未) |
 | シグナル(ハンドラ、sigaltstack、EINTR、SA_RESTART、sigsuspend、SIGPIPE) | 完了 | (未) |
-| OS 上の uv | 未(uv のバイナリのダウンロードの許可待ち) | — |
+| OS 上の uv(venv、init、run、add、PyPI からの pip install、uv が配る Python の install と実行。そのための madvise、/proc/self/exe、eventfd、rlimit、flock、本物の vfork、statx、openat2、O_NONBLOCK、SEQPACKET、コピーオンライトの fork、プロセスグループ、copy_file_range、pidfd、memfd、epoll のエッジトリガ、例外の同期のシグナル、AT_HWCAP、複数セクタの I/O、group commit。ADR-0011、ADR-0012) | 完了 | `p2-uv` |
