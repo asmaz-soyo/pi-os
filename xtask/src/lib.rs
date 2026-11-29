@@ -610,6 +610,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("pgrp", &[]),
     ("copyrange", &[]),
     ("pidfd", &[]),
+    ("faultsig", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["uname", "-sm"]),

@@ -36,6 +36,8 @@ pub struct SigInfo {
     pub code: i32,
     pub pid: u32,
     pub uid: u32,
+    /// 例外のシグナル(SIGILL、SIGSEGV など)の si_addr。pid と uid と同じ場所に入る
+    pub addr: Option<u64>,
 }
 
 /// シグナル用のスタック(stack_t)
@@ -64,8 +66,13 @@ pub fn write_frame(
     // siginfo
     put(0, &info.signo.to_le_bytes());
     put(8, &info.code.to_le_bytes());
-    put(16, &info.pid.to_le_bytes());
-    put(20, &info.uid.to_le_bytes());
+    match info.addr {
+        Some(addr) => put(16, &addr.to_le_bytes()),
+        None => {
+            put(16, &info.pid.to_le_bytes());
+            put(20, &info.uid.to_le_bytes());
+        }
+    }
     // ucontext
     put(UC_STACK, &stack.sp.to_le_bytes());
     put(UC_STACK + 8, &stack.flags.to_le_bytes());
@@ -152,6 +159,20 @@ mod tests {
     }
 
     #[test]
+    fn a_fault_signal_carries_the_address_in_si_addr() {
+        let mut buf = Box::new([0u8; FRAME_SIZE]);
+        let info = SigInfo {
+            signo: 11,
+            code: 2,
+            addr: Some(0x1234_5678_9abc),
+            ..SigInfo::default()
+        };
+        write_frame(&mut buf, &TrapFrame::default(), &info, 0, &Stack::default());
+        assert_eq!(&buf[8..12], &2i32.to_le_bytes(), "si_code");
+        assert_eq!(&buf[16..24], &0x1234_5678_9abcu64.to_le_bytes(), "si_addr");
+    }
+
+    #[test]
     fn the_frame_follows_the_linux_layout() {
         let mut buf = Box::new([0u8; FRAME_SIZE]);
         let info = SigInfo {
@@ -159,6 +180,7 @@ mod tests {
             code: 0,
             pid: 42,
             uid: 0,
+            addr: None,
         };
         let stack = Stack {
             sp: 0x5000_0000,

@@ -73,6 +73,38 @@ pub fn is_user_write_permission_fault(esr: u64) -> bool {
         && (0b00_1100..=0b00_1111).contains(&(esr & 0x3f)) // DFSC:権限のフォールト
 }
 
+/// EL0 で起きた例外(システムコールでないもの)の種類。どのシグナルにするかを決めるため
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserFault {
+    /// 未定義の命令、システムレジスタへのアクセスのトラップなど(SIGILL)
+    Undefined,
+    /// マップされていない場所(翻訳のフォールト。SIGSEGV の SEGV_MAPERR)。アドレスは FAR
+    Unmapped,
+    /// 権限がない(読み出し専用に書いた、など。SIGSEGV の SEGV_ACCERR)。アドレスは FAR
+    Denied,
+    /// アラインメントの違反(データは FAR、PC と SP はそのレジスタ。SIGBUS)
+    Misaligned,
+    /// `brk`(SIGTRAP)
+    Breakpoint,
+}
+
+impl UserFault {
+    pub fn from_esr(esr: u64) -> Self {
+        match ExceptionClass::from_esr(esr) {
+            ExceptionClass::DataAbortLowerEl | ExceptionClass::InstructionAbortLowerEl => {
+                match esr & 0x3f {
+                    0b00_0000..=0b00_0111 => Self::Unmapped,
+                    0b10_0001 => Self::Misaligned,
+                    _ => Self::Denied,
+                }
+            }
+            ExceptionClass::PcAlignment | ExceptionClass::SpAlignment => Self::Misaligned,
+            ExceptionClass::Brk => Self::Breakpoint,
+            _ => Self::Undefined,
+        }
+    }
+}
+
 /// ESR を人が読める形で表示するためのラッパー。
 #[derive(Debug, Clone, Copy)]
 pub struct Esr(pub u64);
@@ -121,6 +153,35 @@ mod tests {
 
     fn esr(ec: u32, iss: u32) -> u64 {
         ((ec as u64) << 26) | (1 << 25) | iss as u64
+    }
+
+    #[test]
+    fn user_faults_are_classified_for_their_signal() {
+        assert_eq!(UserFault::from_esr(esr(0x00, 0)), UserFault::Undefined);
+        assert_eq!(
+            UserFault::from_esr(esr(0x18, 0)),
+            UserFault::Undefined,
+            "sysreg"
+        );
+        assert_eq!(UserFault::from_esr(esr(0x24, 0x06)), UserFault::Unmapped);
+        assert_eq!(
+            UserFault::from_esr(esr(0x20, 0x07)),
+            UserFault::Unmapped,
+            "instruction"
+        );
+        assert_eq!(UserFault::from_esr(esr(0x24, 0x0f)), UserFault::Denied);
+        assert_eq!(
+            UserFault::from_esr(esr(0x24, 0x0b)),
+            UserFault::Denied,
+            "access flag"
+        );
+        assert_eq!(UserFault::from_esr(esr(0x24, 0x21)), UserFault::Misaligned);
+        assert_eq!(
+            UserFault::from_esr(esr(0x22, 0)),
+            UserFault::Misaligned,
+            "pc"
+        );
+        assert_eq!(UserFault::from_esr(esr(0x3c, 0)), UserFault::Breakpoint);
     }
 
     #[test]

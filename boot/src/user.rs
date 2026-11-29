@@ -266,17 +266,56 @@ pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
                     return;
                 }
             }
-            kernel::println!(
-                "[pi-os] user fault: {} at pc {:#x}, address {:#x}",
-                Esr(frame.esr),
-                frame.elr,
-                frame.far
-            );
-            // Linux と同じく、致命的な例外はスレッドのグループ全体を終わらせる
-            // (1 スレッドだけ終わると、残りのスレッドが待ち続けて固まる)
-            terminate(kernel::sched::current(), kernel::signal::SIGSEGV)
+            fault_signal(frame)
         }
     }
+}
+
+/// ユーザーの例外を、起こしたスレッドへの同期のシグナルにする(Linux の force_sig_fault)。
+/// ハンドラがあれば呼ぶ(siginfo に si_code と si_addr)。ブロックされていたり、無視にされていたり、
+/// ハンドラがなければ、既定の動作でスレッドのグループ全体を終わらせる(同期の例外は止められない)
+fn fault_signal(frame: &mut TrapFrame) {
+    use arch_aarch64::esr::UserFault;
+    use kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP, bit};
+    // si_code(Linux と同じ値)
+    const ILL_ILLOPC: i32 = 1;
+    const SEGV_MAPERR: i32 = 1;
+    const SEGV_ACCERR: i32 = 2;
+    const BUS_ADRALN: i32 = 1;
+    const TRAP_BRKPT: i32 = 1;
+    let (sig, code, addr) = match UserFault::from_esr(frame.esr) {
+        UserFault::Undefined => (SIGILL, ILL_ILLOPC, frame.elr),
+        UserFault::Unmapped => (SIGSEGV, SEGV_MAPERR, frame.far),
+        UserFault::Denied => (SIGSEGV, SEGV_ACCERR, frame.far),
+        UserFault::Misaligned => (SIGBUS, BUS_ADRALN, frame.far),
+        UserFault::Breakpoint => (SIGTRAP, TRAP_BRKPT, frame.elr),
+    };
+    let pid = kernel::sched::current();
+    let handler = PROCESSES
+        .with(pid, |p| {
+            let blocked = p.sig_blocked & bit(sig) != 0;
+            match p.sig_actions.lock().disposition(sig) {
+                Disposition::Handle(act) if !blocked => Some(act),
+                _ => None,
+            }
+        })
+        .flatten();
+    if let Some(act) = handler {
+        if deliver(pid, frame, sig, act, Some((code, addr))) {
+            return;
+        }
+        // フレームを積めない(スタックが壊れている):Linux と同じく SIGSEGV で終わる
+        terminate(pid, SIGSEGV);
+    }
+    kernel::println!(
+        "[pi-os] user fault: {} at pc {:#x}, address {:#x}",
+        Esr(frame.esr),
+        frame.elr,
+        frame.far
+    );
+    // Linux と同じく、致命的な例外はスレッドのグループ全体を終わらせる
+    // (1 スレッドだけ終わると、残りのスレッドが待ち続けて固まる)
+    terminate(pid, sig)
 }
 
 /// EL0 に戻る直前(`before_return_to_user`)の、プロセスに関する処理:保留中のシグナルを配る。
@@ -306,7 +345,7 @@ pub(crate) fn before_return_to_user(frame: &mut TrapFrame) {
                 {
                     rewind(frame, x0);
                 }
-                if !deliver(pid, frame, sig, act) {
+                if !deliver(pid, frame, sig, act, None) {
                     // フレームを積めない(スタックが壊れている):Linux と同じく SIGSEGV で終わる
                     terminate(pid, kernel::signal::SIGSEGV);
                 }
@@ -342,7 +381,14 @@ fn terminate(pid: kernel::process::Pid, sig: u32) -> ! {
 
 /// ハンドラを呼ぶ:ユーザーのスタック(SA_ONSTACK なら別のスタック)にシグナルフレームを積み、
 /// マスクを足して、ハンドラから始めるようにレジスタを変える
-fn deliver(pid: kernel::process::Pid, frame: &mut TrapFrame, sig: u32, act: SigAction) -> bool {
+/// `fault` は例外から来たシグナルの (si_code, si_addr)
+fn deliver(
+    pid: kernel::process::Pid,
+    frame: &mut TrapFrame,
+    sig: u32,
+    act: SigAction,
+    fault: Option<(i32, u64)>,
+) -> bool {
     use arch_aarch64::signal::{FRAME_SIZE, SigInfo, Stack};
     use kernel::signal::{SA_NODEFER, SA_ONSTACK, SA_RESETHAND, bit};
     const SS_ONSTACK: i32 = 1;
@@ -368,6 +414,8 @@ fn deliver(pid: kernel::process::Pid, frame: &mut TrapFrame, sig: u32, act: SigA
         };
         let info = SigInfo {
             signo: sig as i32,
+            code: fault.map_or(0, |(code, _)| code),
+            addr: fault.map(|(_, addr)| addr),
             ..SigInfo::default()
         };
         let addr = arch_aarch64::signal::frame_address(top);
