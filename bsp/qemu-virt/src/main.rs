@@ -181,6 +181,23 @@ mod tests {
     }
 
     #[test_case]
+    fn txiki_js_runs_from_the_disk() {
+        // txiki.js(QuickJS + libuv):libuv のイベントループのタイマ、スレッドのプールでのファイルの
+        // 読み込み、/dev/urandom の乱数。mimalloc は大きく mmap するので、デマンドページングが要る
+        let script = b"cat > /tmp/t.js <<'JS'
+const f = await tjs.open('/etc/motd', 'r');
+const n = await f.read(new Uint8Array(64));
+await f.close();
+const r = crypto.getRandomValues(new Uint8Array(8));
+await new Promise((ok) => setTimeout(ok, 50));
+console.log('tjs', n > 0, r.some((b) => b != 0));
+JS
+            test \"$(/usr/bin/tjs run /tmp/t.js)\" = 'tjs true true'";
+        let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+        assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+    }
+
+    #[test_case]
     fn the_fat32_partition_of_the_disk_is_mounted_on_boot() {
         assert_eq!(boot::run_program("/bin/bootread", &[b"bootread"]), Ok(0));
     }

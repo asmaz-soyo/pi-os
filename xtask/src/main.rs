@@ -390,6 +390,7 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
         copy_tree(&cpython, &stage)?;
     }
     add_uv(&stage)?;
+    add_txiki(&stage)?;
     copy_tree(&root().join("user/diskroot"), &stage)?;
     for (rel, content) in overlay {
         std::fs::write(stage.join(rel), content).map_err(|e| e.to_string())?;
@@ -445,6 +446,134 @@ fn add_uv(stage: &std::path::Path) -> Result<(), String> {
     } else {
         Err(format!("could not unpack {ARCHIVE}"))
     }
+}
+
+/// txiki.js(QuickJS + libuv の JavaScript の実行環境)をビルドして、ディスクの /usr/bin/tjs に入れる。
+/// 依存物まで含めると約 318MB あるので、リポジトリには入れず、`target/txiki` に取ってくる。
+/// 取ってきたら、txiki.js とサブモジュールのコミットが `user/third_party/txiki/pins` と同じかを確かめる。
+/// ビルドには cmake と zig が要る(一度ビルドしたものは使い回す)
+fn add_txiki(stage: &std::path::Path) -> Result<(), String> {
+    let work = root().join("target/txiki");
+    let tjs = work.join("build/tjs");
+    if !tjs.exists() {
+        build_txiki(&work)?;
+    }
+    let bin = stage.join("usr/bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    std::fs::copy(&tjs, bin.join("tjs")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn build_txiki(work: &std::path::Path) -> Result<(), String> {
+    let pins = std::fs::read_to_string(root().join("user/third_party/txiki/pins"))
+        .map_err(|e| e.to_string())?;
+    let field = |key: &str| {
+        pins.lines()
+            .find_map(|l| l.strip_prefix(key).map(|v| v.trim().to_string()))
+            .ok_or(format!("pins: no {key}"))
+    };
+    let (url, tag) = (field("url ")?, field("tag ")?);
+    let src = work.join("src");
+    let run = |cmd: &mut Command, what: &str| -> Result<(), String> {
+        let st = cmd.status().map_err(|e| format!("{what}: {e}"))?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(format!("{what} failed"))
+        }
+    };
+    if !src.join("CMakeLists.txt").exists() {
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+        run(
+            Command::new("git")
+                .args(["clone", "-q", "--depth", "1", "--branch", &tag])
+                .args(["--recurse-submodules", "--shallow-submodules"])
+                .arg(&url)
+                .arg(&src),
+            "fetching txiki.js",
+        )?;
+    }
+    // 取ってきたものが、記録したコミットと同じか
+    for line in pins
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("url ") && !l.starts_with("tag "))
+    {
+        let Some((path, want)) = line.split_once(' ') else {
+            continue;
+        };
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(src.join(path))
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if got != want {
+            return Err(format!("txiki.js {path}: commit {got}, expected {want}"));
+        }
+    }
+    // zig をコンパイラとして呼ぶ小さなスクリプトと、cmake のツールチェーンのファイル
+    let bin = work.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let zig = std::env::var("ZIG").unwrap_or_else(|_| "zig".to_string());
+    for (name, sub) in [("cc", "cc"), ("c++", "c++")] {
+        let script = format!("#!/bin/sh\nexec {zig} {sub} -target aarch64-linux-musl \"$@\"\n");
+        let path = bin.join(format!("zig-{name}"));
+        std::fs::write(&path, script).map_err(|e| e.to_string())?;
+        run(Command::new("chmod").arg("+x").arg(&path), "chmod")?;
+    }
+    let ar = bin.join("zig-ar");
+    std::fs::write(&ar, format!("#!/bin/sh\nexec {zig} ar \"$@\"\n")).map_err(|e| e.to_string())?;
+    run(Command::new("chmod").arg("+x").arg(&ar), "chmod")?;
+    let toolchain = work.join("zig-aarch64-musl.cmake");
+    std::fs::write(
+        &toolchain,
+        format!(
+            "set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR aarch64)\n\
+             set(CMAKE_C_COMPILER {b}/zig-cc)\nset(CMAKE_CXX_COMPILER {b}/zig-c++)\n\
+             set(CMAKE_AR {b}/zig-ar CACHE FILEPATH \"\")\nset(CMAKE_RANLIB /bin/true CACHE FILEPATH \"\")\n\
+             set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)\nset(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)\n\
+             set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)\n",
+            b = bin.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let build = work.join("build");
+    let cache = work.join("zig-cache");
+    run(
+        Command::new("cmake")
+            .arg("-S")
+            .arg(&src)
+            .arg("-B")
+            .arg(&build)
+            .arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", toolchain.display()))
+            .arg("-DCMAKE_BUILD_TYPE=Release")
+            // FFI はホストの libffi を使えない。WebAssembly はまだ使わない
+            .args(["-DBUILD_WITH_FFI=OFF", "-DBUILD_WITH_WASM=OFF"])
+            // mimalloc は aarch64 で ARMv8.1 の命令を使おうとする(Pi 3B の cortex-a53 は ARMv8.0)
+            .arg("-DMI_NO_OPT_ARCH=ON")
+            // zig は __DATE__ を使うと誤りにする(再現できるビルドのため)
+            .args([
+                "-DCMAKE_C_FLAGS=-Wno-error=date-time",
+                "-DCMAKE_CXX_FLAGS=-Wno-error=date-time",
+            ])
+            .arg("-DCMAKE_EXE_LINKER_FLAGS=-static -s")
+            .env("ZIG_LOCAL_CACHE_DIR", &cache)
+            .env("ZIG_GLOBAL_CACHE_DIR", &cache)
+            .stdout(std::process::Stdio::null()),
+        "configuring txiki.js (cmake is needed)",
+    )?;
+    let jobs = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+    run(
+        Command::new("cmake")
+            .arg("--build")
+            .arg(&build)
+            .arg(format!("-j{jobs}"))
+            .env("ZIG_LOCAL_CACHE_DIR", &cache)
+            .env("ZIG_GLOBAL_CACHE_DIR", &cache)
+            .stdout(std::process::Stdio::null()),
+        "building txiki.js",
+    )
 }
 
 /// ユーザーランドをビルドし、build.rs が作った initramfs.tar の場所を cargo に聞く
