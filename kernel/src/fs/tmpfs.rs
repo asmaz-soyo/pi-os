@@ -107,6 +107,18 @@ struct TmpFile {
     ino: u64,
 }
 
+/// どのディレクトリにも名前のない、メモリの上のファイル(memfd_create)。中身は tmpfs の
+/// ファイルと同じくページに置く。最後の参照(fd)がなくなると消える
+pub fn anonymous_file(phys: &'static dyn hal::mmu::PhysMemory) -> Arc<dyn File> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Arc::new(TmpFile {
+        // 上限はほかの tmpfs と同じく決めず、フレームがなくなったら ENOSPC
+        data: Pages::new(PageStore::new(phys, usize::MAX / 2)),
+        meta: Meta::new(0o777),
+        ino: 0x8000_0000 + NEXT.fetch_add(1, Ordering::Relaxed),
+    })
+}
+
 impl File for TmpFile {
     meta_ops!();
 

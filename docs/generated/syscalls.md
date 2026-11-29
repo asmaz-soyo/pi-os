@@ -120,9 +120,10 @@
 | 261 | `prlimit64` | 4 |
 | 276 | `renameat2` | 5 |
 | 278 | `getrandom` | 3 |
+| 279 | `memfd_create` | 2 |
 | 285 | `copy_file_range` | 6 |
 | 291 | `statx` | 5 |
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 119 個
+合計 120 個

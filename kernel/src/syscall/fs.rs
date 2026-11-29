@@ -1290,3 +1290,26 @@ pub fn sendfile(
     }
     Ok(done)
 }
+
+/// memfd_create(name, flags):名前のない、メモリの上のファイルを作る(読み書きで開いた fd を返す)
+pub fn memfd_create(p: &mut Process, name: u64, flags: u64) -> Result<u64, Errno> {
+    const MFD_CLOEXEC: u64 = 1;
+    const MFD_ALLOW_SEALING: u64 = 2;
+    const MFD_NOEXEC_SEAL: u64 = 8;
+    const MFD_EXEC: u64 = 0x10;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // 名前は "memfd:" を付けて 255 バイトに収まる長さまで(Linux と同じ 249)
+    // (名前は /proc/<pid>/fd の表示に使うだけなので、確かめたら捨てる)
+    p.mem.read_cstr(VirtAddr(name), 250).map_err(|e| match e {
+        Errno::ENAMETOOLONG => Errno::EINVAL,
+        e => e,
+    })?;
+    let file = crate::fs::tmpfs::anonymous_file(p.mem.phys());
+    let fd = p.fds.insert(OpenFile::new(file, crate::fs::vfs::O_RDWR))?;
+    if flags & MFD_CLOEXEC != 0 {
+        p.fds.set_cloexec(fd as u64, true)?;
+    }
+    Ok(fd as u64)
+}
