@@ -8,6 +8,7 @@
 extern crate std;
 
 pub mod esr;
+pub mod hwcap;
 pub mod mmu;
 pub mod signal;
 pub mod trap;

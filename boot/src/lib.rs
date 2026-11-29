@@ -71,6 +71,8 @@ pub const fn device_va(pa: usize) -> usize {
 pub fn init<B: Board>() {
     // 1. 例外ベクタ(以降の不具合を例外として捕まえられるように)
     exception::init();
+    // CPU の機能(ID レジスタから)。プログラムに AT_HWCAP で渡す
+    kernel::exec::set_hwcaps(arch_aarch64::hwcap::current());
     // 2. 物理メモリとページテーブル(デバイスのアドレスが見えるようになる)
     init_memory::<B>();
     // 3. カーネルヒープ(ここから Box や Vec が使える)

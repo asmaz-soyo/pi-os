@@ -27,6 +27,29 @@ pub const AT_GID: u64 = 13;
 pub const AT_EGID: u64 = 14;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
+/// CPU の機能(Linux の arm64 の HWCAP のビット)
+pub const AT_HWCAP: u64 = 16;
+pub const AT_HWCAP2: u64 = 26;
+
+/// プログラムに渡す CPU の機能(AT_HWCAP, AT_HWCAP2)。起動のときに BSP が CPU から決める
+/// (コアは CPU のレジスタを読まない)
+static HWCAPS: [core::sync::atomic::AtomicU64; 2] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+/// CPU の機能を登録する(起動のときに 1 回)
+pub fn set_hwcaps(caps: (u64, u64)) {
+    use core::sync::atomic::Ordering::Relaxed;
+    HWCAPS[0].store(caps.0, Relaxed);
+    HWCAPS[1].store(caps.1, Relaxed);
+}
+
+/// 登録した CPU の機能
+pub fn hwcaps() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (HWCAPS[0].load(Relaxed), HWCAPS[1].load(Relaxed))
+}
 
 /// 読み込みの結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +331,8 @@ fn build_stack(
         (AT_PHENT, elf.phent),
         (AT_PHNUM, elf.phnum),
         (AT_PAGESZ, PAGE_SIZE),
+        (AT_HWCAP, hwcaps().0),
+        (AT_HWCAP2, hwcaps().1),
         (AT_ENTRY, elf.entry),
         (AT_UID, 0),
         (AT_EUID, 0),
@@ -418,6 +443,9 @@ mod tests {
             p += 16;
         }
         assert_eq!(aux[&AT_PAGESZ], 4096);
+        // CPU の機能(起動のときに BSP が ID レジスタから決める。テストでは決めていないので 0)
+        assert_eq!(aux.get(&AT_HWCAP), Some(&hwcaps().0));
+        assert_eq!(aux.get(&AT_HWCAP2), Some(&hwcaps().1));
         assert_eq!(aux[&AT_ENTRY], 0x40_1000);
         assert_eq!(aux[&AT_PHENT], 56);
         assert_eq!(aux[&AT_PHNUM], 2);

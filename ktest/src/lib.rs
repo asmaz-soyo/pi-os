@@ -340,6 +340,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn programs_see_the_cpu_features_in_at_hwcap() {
+            assert_eq!(boot::run_program("/bin/hwcap", &[b"hwcap"]), Ok(0));
+        }
+
+        #[test_case]
         fn proc_self_exe_is_the_running_program() {
             // ls は BusyBox のアプレット(/bin/ls → /bin/busybox)なので、ls が見る自分の
             // /proc/self/exe は /bin/busybox を指す(readlink のアプレットは入れていない)。
