@@ -391,6 +391,7 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     }
     add_uv(&stage)?;
     add_txiki(&stage)?;
+    add_node(&stage)?;
     copy_tree(&root().join("user/diskroot"), &stage)?;
     for (rel, content) in overlay {
         std::fs::write(stage.join(rel), content).map_err(|e| e.to_string())?;
@@ -446,6 +447,19 @@ fn add_uv(stage: &std::path::Path) -> Result<(), String> {
     } else {
         Err(format!("could not unpack {ARCHIVE}"))
     }
+}
+
+/// Node.js(`target/node/node`)があれば、ディスクの /usr/bin/node に入れる。ビルドには 4 時間ほどかかるので、
+/// ここではビルドしない(`user/third_party/node/README.md` の手順で作って置く)
+fn add_node(stage: &std::path::Path) -> Result<(), String> {
+    let node = root().join("target/node/node");
+    if !node.exists() {
+        return Ok(());
+    }
+    let bin = stage.join("usr/bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    std::fs::copy(&node, bin.join("node")).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// txiki.js(QuickJS + libuv の JavaScript の実行環境)をビルドして、ディスクの /usr/bin/tjs に入れる。

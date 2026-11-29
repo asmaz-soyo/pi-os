@@ -135,6 +135,10 @@ _start:
     orr     x5, x5, #(1 << 0)       // M: MMU
     orr     x5, x5, #(1 << 2)       // C: データキャッシュ
     orr     x5, x5, #(1 << 12)      // I: 命令キャッシュ
+    // EL0 に許すこと(Linux と同じ):JIT(V8)が作った機械語を動かす前に、キャッシュを掃除できるように
+    orr     x5, x5, #(1 << 14)      // DZE: DC ZVA(0 で埋める)
+    orr     x5, x5, #(1 << 15)      // UCT: CTR_EL0(キャッシュの行の大きさ)を読む
+    orr     x5, x5, #(1 << 26)      // UCI: DC CVAU、DC CIVAC、IC IVAU(キャッシュの掃除)
     msr     sctlr_el1, x5
     isb
 
