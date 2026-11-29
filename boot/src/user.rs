@@ -283,8 +283,26 @@ fn fault_signal(frame: &mut TrapFrame) {
     const SEGV_ACCERR: i32 = 2;
     const BUS_ADRALN: i32 = 1;
     const TRAP_BRKPT: i32 = 1;
-    let (sig, code, addr) = match UserFault::from_esr(frame.esr) {
+    let fault = UserFault::from_esr(frame.esr);
+    if fault == UserFault::Unmapped {
+        // まだフレームのない(触ったら用意する)ページなら、用意して同じ命令からやり直す
+        let write = arch_aarch64::esr::is_write(frame.esr);
+        let pid = kernel::sched::current();
+        let va = hal::addr::VirtAddr(frame.far);
+        if PROCESSES.with(pid, |p| p.mem.page_fault(va, write)) == Some(true) {
+            return;
+        }
+    }
+    let (sig, code, addr) = match fault {
         UserFault::Undefined => (SIGILL, ILL_ILLOPC, frame.elr),
+        // フレームがないだけで、範囲(Linux の VMA)はあるなら、権限が足りなかった(SEGV_ACCERR)
+        UserFault::Unmapped
+            if PROCESSES.with(kernel::sched::current(), |p| {
+                p.mem.is_mapped(hal::addr::VirtAddr(frame.far))
+            }) == Some(true) =>
+        {
+            (SIGSEGV, SEGV_ACCERR, frame.far)
+        }
         UserFault::Unmapped => (SIGSEGV, SEGV_MAPERR, frame.far),
         UserFault::Denied => (SIGSEGV, SEGV_ACCERR, frame.far),
         UserFault::Misaligned => (SIGBUS, BUS_ADRALN, frame.far),

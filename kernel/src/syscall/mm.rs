@@ -88,8 +88,14 @@ pub fn mmap(
         p.mem.reserve(VirtAddr(start), len);
         return Ok(start);
     };
+    let Some(f) = file else {
+        // 名前のないメモリ:触ったときに 0 のページを用意する(デマンドページング)。
+        // 大きく取って少しだけ使うプログラム(mimalloc、V8 など)でも、使った分のフレームで済む
+        p.mem.map_lazy(VirtAddr(start), len, map_flags)?;
+        return Ok(start);
+    };
     p.mem.map_zeroed(VirtAddr(start), len, map_flags)?;
-    if let Some(f) = file {
+    {
         // private マップ:今の中身を写す(書き換えてもファイルには戻らない)
         let mut buf = vec![0u8; PAGE_SIZE as usize];
         let mut done = 0;

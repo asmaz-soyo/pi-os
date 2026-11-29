@@ -32,8 +32,9 @@ struct Space {
     phys: &'static dyn PhysMemory,
     /// マップしたページ(解放のため)
     pages: BTreeSet<u64>,
-    /// PROT_NONE で予約したページ(まだ用意していない。mprotect で使えるようにする)
-    reserved: BTreeSet<u64>,
+    /// フレームをまだ用意していない範囲:PROT_NONE で予約しただけ(権限なし)か、名前のない mmap で
+    /// 触ったときに用意する(デマンドページング。権限あり)。マップしたページ(`pages`)が優先する
+    areas: Areas,
     /// コピーオンライトのページ:本当は書けるが、フレームをほかのアドレス空間と共有しているので
     /// 読み出し専用にしてある。書くときに [`Space::make_private`] で自分だけのフレームにする
     cow: BTreeSet<u64>,
@@ -113,6 +114,16 @@ impl UserMemory {
         Ok(Self::wrap(self.inner.lock().fork(space)?))
     }
 
+    /// 触ったときに 0 のページを用意する範囲にする(名前のない mmap)
+    pub fn map_lazy(&mut self, va: VirtAddr, len: u64, flags: MapFlags) -> Result<(), Errno> {
+        self.inner.lock().map_lazy(va, len, flags)
+    }
+
+    /// ユーザーが触って翻訳のフォールトになった(触ったら用意するページなら用意して true)
+    pub fn page_fault(&mut self, va: VirtAddr, write: bool) -> bool {
+        self.inner.lock().page_fault(va, write)
+    }
+
     /// ユーザーの書き込みが権限のフォールトになった(コピーオンライトなら写して true)
     pub fn write_fault(&mut self, va: VirtAddr) -> bool {
         self.inner.lock().write_fault(va)
@@ -148,13 +159,55 @@ impl UserMemory {
     }
 }
 
+/// ページの範囲の表:始まり → (終わり, 権限)。権限が None なら予約しただけ(PROT_NONE)
+#[derive(Default, Clone)]
+struct Areas(alloc::collections::BTreeMap<u64, (u64, Option<MapFlags>)>);
+
+impl Areas {
+    /// ページ `page` を含む範囲の権限
+    fn get(&self, page: u64) -> Option<Option<MapFlags>> {
+        self.0
+            .range(..=page)
+            .next_back()
+            .filter(|(_, (end, _))| page < *end)
+            .map(|(_, (_, f))| *f)
+    }
+
+    /// `start..end` を表から外す(またがる範囲は切る)
+    fn remove(&mut self, start: u64, end: u64) {
+        let overlapping: Vec<(u64, (u64, Option<MapFlags>))> = self
+            .0
+            .range(..end)
+            .filter(|(_, (e, _))| *e > start)
+            .map(|(s, v)| (*s, *v))
+            .collect();
+        for (s, (e, f)) in overlapping {
+            self.0.remove(&s);
+            if s < start {
+                self.0.insert(s, (start, f));
+            }
+            if e > end {
+                self.0.insert(end, (e, f));
+            }
+        }
+    }
+
+    /// `start..end` を権限 `flags` の範囲にする(前の範囲は上書き)
+    fn insert(&mut self, start: u64, end: u64, flags: Option<MapFlags>) {
+        self.remove(start, end);
+        if start < end {
+            self.0.insert(start, (end, flags));
+        }
+    }
+}
+
 impl Space {
     fn new(space: Box<dyn AddressSpace>, phys: &'static dyn PhysMemory) -> Self {
         Self {
             space,
             phys,
             pages: BTreeSet::new(),
-            reserved: BTreeSet::new(),
+            areas: Areas::default(),
             cow: BTreeSet::new(),
             brk: 0,
             mmap_next: 0,
@@ -163,13 +216,45 @@ impl Space {
 
     /// `va` から `len` バイトを予約する(PROT_NONE の mmap。ページはまだ用意しない)
     fn reserve(&mut self, va: VirtAddr, len: u64) {
-        let mut page = va.align_down();
-        let end = (va + len).align_up();
-        while page < end {
-            if !self.pages.contains(&page.0) {
-                self.reserved.insert(page.0);
-            }
-            page = page + PAGE_SIZE;
+        let (start, end) = (va.align_down().0, (va + len).align_up().0);
+        self.areas.insert(start, end, None);
+    }
+
+    /// `va` から `len` バイトを、触ったときに 0 のページを用意する範囲にする(名前のない mmap。
+    /// デマンドページング:フレームは触ったページの分だけ使う)
+    pub fn map_lazy(&mut self, va: VirtAddr, len: u64, flags: MapFlags) -> Result<(), Errno> {
+        let (start, end) = (va.align_down().0, (va + len).align_up().0);
+        if end > USER_END || end < start {
+            return Err(Errno::EINVAL);
+        }
+        self.areas.insert(start, end, Some(flags));
+        Ok(())
+    }
+
+    /// まだフレームのない、触ったら用意するページ `page` に、0 のフレームを用意してマップする
+    fn fault_in(&mut self, page: VirtAddr) -> Result<(), Errno> {
+        let Some(Some(flags)) = self.areas.get(page.0) else {
+            return Err(Errno::EFAULT);
+        };
+        let frame = self.phys.alloc_frame().ok_or(Errno::ENOMEM)?;
+        if self.space.map_page(page, frame, flags).is_err() {
+            self.phys.release_frame(frame);
+            return Err(Errno::ENOMEM);
+        }
+        self.pages.insert(page.0);
+        Ok(())
+    }
+
+    /// ユーザーが触って翻訳のフォールトになった:触ったら用意するページなら用意して true
+    /// (命令をやり直せばよい)。そうでなければ(権限が足りない、何もない場所)false
+    pub fn page_fault(&mut self, va: VirtAddr, write: bool) -> bool {
+        let page = va.align_down();
+        if self.pages.contains(&page.0) {
+            return false;
+        }
+        match self.areas.get(page.0) {
+            Some(Some(flags)) if !write || flags.write => self.fault_in(page).is_ok(),
+            _ => false,
         }
     }
 
@@ -181,21 +266,31 @@ impl Space {
             return Err(Errno::EINVAL);
         }
         let mut page = start;
+        // この呼び出しで新しくマップしたページ(途中で失敗したら返す:フレームを漏らさない)
+        let mut added = Vec::new();
         while page < end {
             if !self.pages.contains(&page.0) {
-                let frame = self.phys.alloc_frame().ok_or(Errno::ENOMEM)?;
-                match self.space.map_page(page, frame, flags) {
-                    Ok(()) => {
-                        self.pages.insert(page.0);
+                let mapped = match self.phys.alloc_frame() {
+                    None => Err(Errno::ENOMEM),
+                    Some(frame) => match self.space.map_page(page, frame, flags) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            self.phys.release_frame(frame);
+                            Err(match e {
+                                MapError::OutOfMemory => Errno::ENOMEM,
+                                _ => Errno::EINVAL,
+                            })
+                        }
+                    },
+                };
+                if let Err(e) = mapped {
+                    for p in added {
+                        self.unmap(VirtAddr(p), PAGE_SIZE);
                     }
-                    Err(e) => {
-                        self.phys.release_frame(frame);
-                        return Err(match e {
-                            MapError::OutOfMemory => Errno::ENOMEM,
-                            _ => Errno::EINVAL,
-                        });
-                    }
+                    return Err(e);
                 }
+                self.pages.insert(page.0);
+                added.push(page.0);
             }
             page = page + PAGE_SIZE;
         }
@@ -204,17 +299,15 @@ impl Space {
 
     /// `va` から `len` バイトのマッピングを外し、フレームを返す。
     pub fn unmap(&mut self, va: VirtAddr, len: u64) {
-        let mut page = va.align_down();
-        let end = (va + len).align_up();
-        while page < end {
-            self.reserved.remove(&page.0);
-            self.cow.remove(&page.0);
-            if self.pages.remove(&page.0)
-                && let Some(frame) = self.space.unmap_page(page)
-            {
+        let (start, end) = (va.align_down().0, (va + len).align_up().0);
+        self.areas.remove(start, end);
+        let mapped: Vec<u64> = self.pages.range(start..end).copied().collect();
+        for page in mapped {
+            self.cow.remove(&page);
+            self.pages.remove(&page);
+            if let Some(frame) = self.space.unmap_page(VirtAddr(page)) {
                 self.phys.release_frame(frame);
             }
-            page = page + PAGE_SIZE;
         }
     }
 
@@ -223,18 +316,20 @@ impl Space {
     pub fn protect(&mut self, va: VirtAddr, len: u64, flags: MapFlags) -> Result<(), Errno> {
         let start = va.align_down();
         let end = (va + len).align_up();
+        // マップしたページか、予約・触ったら用意する範囲でなければ ENOMEM(Linux と同じ)
         let mut page = start;
         while page < end {
-            if !self.pages.contains(&page.0) && !self.reserved.contains(&page.0) {
+            if !self.pages.contains(&page.0) && self.areas.get(page.0).is_none() {
                 return Err(Errno::ENOMEM);
             }
             page = page + PAGE_SIZE;
         }
-        let mut page = start;
-        while page < end {
-            if self.reserved.remove(&page.0) {
-                self.map_zeroed(page, PAGE_SIZE, flags)?;
-            } else {
+        // まだフレームのない所は、権限を変えた「触ったら用意する範囲」にする(フレームは要らない)
+        self.areas.insert(start.0, end.0, Some(flags));
+        let mapped: Vec<u64> = self.pages.range(start.0..end.0).copied().collect();
+        for page in mapped {
+            let page = VirtAddr(page);
+            {
                 let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
                 // 共有しているフレームを書けるようにするなら、コピーオンライトのままにする
                 // (書いたときに写す。共有の相手のページは変えない)
@@ -250,33 +345,36 @@ impl Space {
                     self.cow.remove(&page.0);
                 }
             }
-            page = page + PAGE_SIZE;
         }
         Ok(())
     }
 
-    /// `va` から `len` バイトの中身を捨て、0 のページにする(MADV_DONTNEED)。
-    /// Linux はフレームを返して、次に触ったときに 0 のページを用意する。ここにはまだ
-    /// 「触ったときにページを用意する」仕組みがないので、フレームはそのままで中身を 0 にする
-    /// (見え方は同じ。使うメモリは減らない)。マップも予約もされていないページがあれば、
-    /// Linux と同じく、ほかのページは捨ててから ENOMEM を返す
+    /// `va` から `len` バイトの中身を捨てる(MADV_DONTNEED)。Linux と同じく、フレームを返して
+    /// 「触ったら 0 のページを用意する」に戻す(共有の相手のページは変わらない:参照を減らすだけ)。
+    /// マップも予約もされていないページがあれば、ほかのページは捨ててから ENOMEM を返す
     pub fn discard(&mut self, va: VirtAddr, len: u64) -> Result<(), Errno> {
+        let (start, end) = (va.align_down().0, (va + len).align_up().0);
         let mut hole = false;
-        let mut page = va.align_down();
-        let end = (va + len).align_up();
+        let mut page = start;
         while page < end {
-            if self.pages.contains(&page.0) {
-                // 共有しているフレームを 0 にすると、相手のページまで消える:先に自分だけのものに
-                let frame = self.make_private(page)?;
-                // SAFETY: このアドレス空間にマップされた 4KiB のフレーム
-                unsafe {
-                    core::ptr::write_bytes(self.phys.frame_ptr(frame), 0, PAGE_SIZE as usize)
-                };
-            } else if !self.reserved.contains(&page.0) {
+            if !self.pages.contains(&page) && self.areas.get(page).is_none() {
                 hole = true;
             }
-            // 予約しただけのページ(PROT_NONE)には、捨てる中身がない
-            page = page + PAGE_SIZE;
+            page += PAGE_SIZE;
+        }
+        let mapped: Vec<u64> = self.pages.range(start..end).copied().collect();
+        for page in mapped {
+            let va = VirtAddr(page);
+            let (frame, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
+            let logical = MapFlags {
+                write: flags.write || self.cow.contains(&page),
+                ..flags
+            };
+            self.cow.remove(&page);
+            self.pages.remove(&page);
+            self.space.unmap_page(va);
+            self.phys.release_frame(frame);
+            self.areas.insert(page, page + PAGE_SIZE, Some(logical));
         }
         if hole { Err(Errno::ENOMEM) } else { Ok(()) }
     }
@@ -288,7 +386,7 @@ impl Space {
         let mut child = Space::new(space, self.phys);
         child.brk = self.brk;
         child.mmap_next = self.mmap_next;
-        child.reserved = self.reserved.clone();
+        child.areas = self.areas.clone();
         let pages: Vec<u64> = self.pages.iter().copied().collect();
         for page in pages {
             let va = VirtAddr(page);
@@ -371,7 +469,8 @@ impl Space {
     }
 
     pub fn is_mapped(&self, va: VirtAddr) -> bool {
-        self.pages.contains(&va.align_down().0)
+        let page = va.align_down().0;
+        self.pages.contains(&page) || matches!(self.areas.get(page), Some(Some(_)))
     }
 
     /// ユーザーのアドレス `va` を含むページの中身と、その中の位置。権限を確かめる。
@@ -382,6 +481,12 @@ impl Space {
         if write && self.cow.contains(&va.align_down().0) {
             // カーネルがユーザーの代わりに書く:コピーオンライトのページは先に写す
             self.make_private(va.align_down())?;
+        }
+        if !self.pages.contains(&va.align_down().0)
+            && matches!(self.areas.get(va.align_down().0), Some(Some(_)))
+        {
+            // まだフレームのないページ:ユーザーが触ったときと同じく、ここで用意する
+            self.fault_in(va.align_down())?;
         }
         let (pa, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
         if !flags.user || (write && !flags.write) {
@@ -496,13 +601,19 @@ pub(crate) mod tests {
     pub struct FakePhys {
         frames: crate::sync::SpinLock<BTreeMap<u64, FakeFrame>>,
         next: core::sync::atomic::AtomicU64,
+        /// 同時に持てるフレームの数(物理メモリの大きさのまね)
+        limit: usize,
     }
 
     impl FakePhys {
         pub fn leak() -> &'static FakePhys {
+            Self::with_limit(usize::MAX)
+        }
+        pub fn with_limit(limit: usize) -> &'static FakePhys {
             Box::leak(Box::new(FakePhys {
                 frames: crate::sync::SpinLock::new(BTreeMap::new()),
                 next: core::sync::atomic::AtomicU64::new(0x1000_0000),
+                limit,
             }))
         }
         pub fn live_frames(&self) -> usize {
@@ -512,6 +623,9 @@ pub(crate) mod tests {
 
     impl PhysMemory for FakePhys {
         fn alloc_frame(&self) -> Option<PhysAddr> {
+            if self.frames.lock().len() >= self.limit {
+                return None;
+            }
             let pa = self
                 .next
                 .fetch_add(PAGE_SIZE, core::sync::atomic::Ordering::Relaxed);
@@ -810,6 +924,95 @@ pub(crate) mod tests {
         child.discard(A, PAGE_SIZE).unwrap();
         assert_eq!(read(&mut child, A, 6), [0; 6]);
         assert_eq!(read(&mut parent, A, 6), b"parent");
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_lazy_mapping_takes_frames_only_for_the_pages_touched() {
+        // デマンドページング:1GiB を取っても、フレームは触ったページの分だけ
+        let (mut mem, phys) = memory();
+        mem.map_lazy(A, GIB, MapFlags::USER_RW).unwrap();
+        assert_eq!(phys.live_frames(), 0);
+        assert!(mem.is_mapped(A + (GIB - 1)));
+        mem.copy_to_user(A + 5 * PAGE_SIZE + 3, b"lazy").unwrap();
+        assert_eq!(phys.live_frames(), 1);
+        assert_eq!(read(&mut mem, A + 5 * PAGE_SIZE, 7), b"\0\0\0lazy");
+        // まだ触っていないページも、読めば 0
+        assert_eq!(read(&mut mem, A + 100 * PAGE_SIZE, 4), [0; 4]);
+    }
+
+    #[test]
+    fn a_fault_on_a_lazy_page_maps_it_and_other_faults_are_real() {
+        let (mut mem, phys) = memory();
+        mem.map_lazy(A, 4 * PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        mem.map_lazy(A + 8 * PAGE_SIZE, PAGE_SIZE, MapFlags::USER_R)
+            .unwrap();
+        // ユーザーが触った(翻訳のフォールト):フレームを用意して、命令をやり直せばよい
+        assert!(mem.page_fault(A + PAGE_SIZE + 9, true));
+        assert_eq!(phys.live_frames(), 1);
+        // 読み出し専用の lazy なページへの書き込み、マップされていない場所は本当の誤り
+        assert!(!mem.page_fault(A + 8 * PAGE_SIZE, true));
+        assert!(mem.page_fault(A + 8 * PAGE_SIZE, false));
+        assert!(!mem.page_fault(VirtAddr(0x9000_0000), false));
+    }
+
+    #[test]
+    fn fork_keeps_untouched_pages_lazy_in_both() {
+        let (mut parent, phys) = memory();
+        parent
+            .map_lazy(A, 16 * PAGE_SIZE, MapFlags::USER_RW)
+            .unwrap();
+        parent.copy_to_user(A, b"p").unwrap();
+        let mut child = parent.fork(Box::new(FakeSpace::default())).unwrap();
+        assert_eq!(
+            phys.live_frames(),
+            1,
+            "the touched page is shared, the rest stays lazy"
+        );
+        child.copy_to_user(A + 3 * PAGE_SIZE, b"c").unwrap();
+        assert_eq!(phys.live_frames(), 2);
+        assert_eq!(read(&mut parent, A + 3 * PAGE_SIZE, 1), [0]);
+        assert_eq!(read(&mut child, A, 1), b"p");
+    }
+
+    #[test]
+    fn dontneed_gives_the_frame_back_and_the_page_reads_zero() {
+        // MADV_DONTNEED:Linux と同じく、フレームを返して、次に触ったときに 0 のページ
+        let (mut mem, phys) = memory();
+        mem.map_lazy(A, 2 * PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        mem.copy_to_user(A, b"data").unwrap();
+        mem.discard(A, 2 * PAGE_SIZE).unwrap();
+        assert_eq!(phys.live_frames(), 0);
+        assert_eq!(read(&mut mem, A, 4), [0; 4]);
+    }
+
+    #[test]
+    fn mprotect_on_reserved_or_lazy_pages_takes_no_frames() {
+        // V8 のように、PROT_NONE で大きく取ってから mprotect で使えるようにしても、フレームは要らない
+        let (mut mem, phys) = memory();
+        mem.reserve(A, GIB);
+        mem.protect(A, GIB, MapFlags::USER_RW).unwrap();
+        assert_eq!(phys.live_frames(), 0);
+        mem.copy_to_user(A + 10 * PAGE_SIZE, b"v8").unwrap();
+        mem.protect(A, 64 * PAGE_SIZE, MapFlags::USER_R).unwrap();
+        assert_eq!(
+            mem.copy_to_user(A + 11 * PAGE_SIZE, b"x"),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(read(&mut mem, A + 10 * PAGE_SIZE, 2), b"v8");
+    }
+
+    #[test]
+    fn a_failed_eager_mapping_gives_back_what_it_took() {
+        let phys = FakePhys::with_limit(8);
+        let mut mem = UserMemory::new(Box::new(FakeSpace::default()), phys);
+        assert_eq!(
+            mem.map_zeroed(A, 16 * PAGE_SIZE, MapFlags::USER_RW),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(phys.live_frames(), 0);
+        assert!(mem.map_zeroed(A, 4 * PAGE_SIZE, MapFlags::USER_RW).is_ok());
     }
 
     #[test]

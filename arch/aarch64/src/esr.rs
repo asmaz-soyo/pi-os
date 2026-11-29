@@ -73,6 +73,14 @@ pub fn is_user_write_permission_fault(esr: u64) -> bool {
         && (0b00_1100..=0b00_1111).contains(&(esr & 0x3f)) // DFSC:権限のフォールト
 }
 
+/// データアボートが書き込みで起きたか(ISS の WnR)。命令アボートは読み出し(false)
+pub fn is_write(esr: u64) -> bool {
+    matches!(
+        ExceptionClass::from_esr(esr),
+        ExceptionClass::DataAbortLowerEl | ExceptionClass::DataAbortSameEl
+    ) && esr & (1 << 6) != 0
+}
+
 /// EL0 で起きた例外(システムコールでないもの)の種類。どのシグナルにするかを決めるため
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserFault {
