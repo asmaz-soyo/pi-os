@@ -16,6 +16,7 @@ pub mod futex;
 pub mod gpio;
 pub mod init;
 pub mod irq;
+pub mod itimer;
 pub mod mm;
 pub mod net;
 pub mod panic;

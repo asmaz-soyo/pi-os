@@ -598,6 +598,7 @@ impl ProcessTable {
         drop(process);
         if tgid == pid {
             self.jobs.lock().remove(&pid);
+            crate::itimer::forget(pid); // 区間タイマもプロセスのもの
         }
         // pidfd で終わるのを待っている人(poll / epoll)を起こす
         crate::wait::POLL_WQ.wake_all();

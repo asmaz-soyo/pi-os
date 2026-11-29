@@ -85,6 +85,8 @@ pub fn init<B: Board>() {
     init_scheduler();
     // 6. タイマ割り込み
     start_timer::<B>();
+    // 区間タイマ(setitimer、alarm)の期限を見て、SIGALRM を送るスレッド
+    kernel::sched::spawn(kernel::itimer::run, 0).expect("start the itimer thread");
     // 7. キャッシュに残った書き込みを、後ろで少しずつディスクへ書くスレッド(ディスクがあるときだけ)
     if kernel::block::find("vda").is_some() {
         kernel::sched::spawn(flusher, 0).expect("start the flusher thread");

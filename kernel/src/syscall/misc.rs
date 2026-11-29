@@ -247,3 +247,58 @@ pub fn prlimit64(
     }
     Ok(0)
 }
+
+/// struct itimerval { it_interval, it_value }(どちらも timeval:秒 8 バイト、マイクロ秒 8 バイト)を読む。
+/// (間隔, 値) をナノ秒で
+fn read_itimerval(p: &mut Process, ptr: u64) -> Result<(u64, u64), Errno> {
+    let mut b = [0u8; 32];
+    p.mem.copy_from_user(VirtAddr(ptr), &mut b)?;
+    let w = |i: usize| i64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    let ns = |sec: i64, usec: i64| -> Result<u64, Errno> {
+        if sec < 0 || !(0..1_000_000).contains(&usec) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(sec as u64 * 1_000_000_000 + usec as u64 * 1000)
+    };
+    Ok((ns(w(0), w(1))?, ns(w(2), w(3))?))
+}
+
+/// (間隔, 残り)(ナノ秒)を struct itimerval にして書く。マイクロ秒に切り上げる(0 でない残りが 0 に見えないように)
+fn write_itimerval(p: &mut Process, ptr: u64, (interval, value): (u64, u64)) -> Result<(), Errno> {
+    let tv = |ns: u64| {
+        let us = ns.div_ceil(1000);
+        [(us / 1_000_000) as i64, (us % 1_000_000) as i64]
+    };
+    let words = [tv(interval), tv(value)].concat();
+    let bytes: alloc::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    p.mem.copy_to_user(VirtAddr(ptr), &bytes)
+}
+
+const ITIMER_REAL: u64 = 0;
+
+/// setitimer(which, new, old)。ITIMER_REAL だけ(期限で SIGALRM)。musl の alarm もこれを使う
+pub fn setitimer(p: &mut Process, which: u64, new: u64, old: u64) -> Result<u64, Errno> {
+    if which != ITIMER_REAL {
+        return Err(Errno::EINVAL);
+    }
+    let (interval, value) = if new == 0 {
+        (0, 0)
+    } else {
+        read_itimerval(p, new)?
+    };
+    let (rest, old_interval) = crate::itimer::set(p.process_id(), value, interval);
+    if old != 0 {
+        write_itimerval(p, old, (old_interval, rest))?;
+    }
+    Ok(0)
+}
+
+/// getitimer(which, cur)
+pub fn getitimer(p: &mut Process, which: u64, cur: u64) -> Result<u64, Errno> {
+    if which != ITIMER_REAL {
+        return Err(Errno::EINVAL);
+    }
+    let (rest, interval) = crate::itimer::get(p.process_id());
+    write_itimerval(p, cur, (interval, rest))?;
+    Ok(0)
+}

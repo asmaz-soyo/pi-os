@@ -60,6 +60,8 @@
 | 96 | `set_tid_address` | 1 |
 | 98 | `futex` | 6 |
 | 101 | `nanosleep` | 2 |
+| 102 | `getitimer` | 2 |
+| 103 | `setitimer` | 3 |
 | 113 | `clock_gettime` | 2 |
 | 115 | `clock_nanosleep` | 4 |
 | 119 | `sched_setscheduler` | 3 |
@@ -126,4 +128,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 120 個
+合計 122 個

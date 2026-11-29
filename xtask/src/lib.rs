@@ -614,6 +614,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("memfd", &[]),
     ("clonefs", &[]),
     ("procself", &[]),
+    ("alarm", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["uname", "-sm"]),

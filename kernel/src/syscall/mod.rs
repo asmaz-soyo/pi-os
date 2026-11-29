@@ -74,6 +74,8 @@ pub mod nr {
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const NANOSLEEP: u64 = 101;
+    pub const GETITIMER: u64 = 102;
+    pub const SETITIMER: u64 = 103;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const SIGALTSTACK: u64 = 132;
@@ -318,6 +320,8 @@ table! {
     };
     nr::FUTEX, "futex", 6 => |p, a| result(futex::futex(p, a[0], a[1], a[2], a[3], a[4], a[5]));
     nr::NANOSLEEP, "nanosleep", 2 => |p, a| result(time::nanosleep(p, a[0]));
+    nr::GETITIMER, "getitimer", 2 => |p, a| result(misc::getitimer(p, a[0], a[1]));
+    nr::SETITIMER, "setitimer", 3 => |p, a| result(misc::setitimer(p, a[0], a[1], a[2]));
     nr::CLOCK_GETTIME, "clock_gettime", 2 => |p, a| result(misc::clock_gettime(p, a[0], a[1]));
     nr::CLOCK_NANOSLEEP, "clock_nanosleep", 4
         => |p, a| result(time::clock_nanosleep(p, a[0], a[1], a[2]));
