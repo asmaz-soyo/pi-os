@@ -198,6 +198,22 @@ JS
     }
 
     #[test_case]
+    fn node_js_and_npm_run_from_the_disk() {
+        // Node.js はビルドに数時間かかるので、置いてあるとき(target/node/node)だけディスクに入る。
+        // なければ何もしない(CI)。npm は TMPDIR にコンパイルのキャッシュを置くので、HOME と同じ所にして、
+        // 終わったらまとめて消す(/tmp はメモリの上)
+        let script = b"test -x /usr/bin/node || exit 0
+            test \"$(node -e 'console.log(require(\"crypto\").createHash(\"sha256\").update(\"pi\").digest(\"hex\").slice(0, 8))')\" = 85b42e17 || exit 3
+            export HOME=/tmp/npm-home TMPDIR=/tmp/npm-home; mkdir -p $HOME/app; cd $HOME/app
+            npm --version | grep -q '^11\\.' || exit 4
+            npm init -y > /dev/null || exit 5
+            grep -q '\"name\": \"app\"' package.json || exit 6
+            cd /; rm -rf $HOME";
+        let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+        assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+    }
+
+    #[test_case]
     fn the_fat32_partition_of_the_disk_is_mounted_on_boot() {
         assert_eq!(boot::run_program("/bin/bootread", &[b"bootread"]), Ok(0));
     }
