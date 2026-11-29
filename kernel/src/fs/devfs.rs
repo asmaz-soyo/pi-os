@@ -159,6 +159,38 @@ impl File for NullFile {
     }
 }
 
+/// 読むと乱数(`/dev/urandom`、`/dev/random`)か 0(`/dev/zero`)がいくらでも出る。書いたものは捨てる
+/// (Linux の /dev/urandom への書き込みは乱数の種に混ぜるだけで、読み出しは変わらない)
+pub struct StreamFile {
+    zero: bool,
+    ino: u64,
+}
+
+impl File for StreamFile {
+    fn stat(&self) -> Stat {
+        Stat {
+            kind: FileKind::CharDevice,
+            mode: 0o666,
+            ino: self.ino,
+            ..Default::default()
+        }
+    }
+
+    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        if self.zero {
+            buf.fill(0);
+        } else {
+            // getrandom と同じ乱数(xorshift。暗号には弱い:ハードウェアの乱数源はまだない)
+            crate::syscall::fill_random(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        Ok(buf.len())
+    }
+}
+
 struct DevDir;
 
 impl File for DevDir {
@@ -197,6 +229,14 @@ impl FileSystem for Devfs {
             "/" => Ok(Arc::new(DevDir)),
             "/console" | "/tty" => Ok(self.console.clone()),
             "/null" => Ok(Arc::new(NullFile)),
+            "/zero" => Ok(Arc::new(StreamFile {
+                zero: true,
+                ino: 0x1_0003,
+            })),
+            "/random" | "/urandom" => Ok(Arc::new(StreamFile {
+                zero: false,
+                ino: 0x1_0004,
+            })),
             "/gpio" => Ok(Arc::new(DevDir)),
             other if other.starts_with("/gpio/") => {
                 let line: usize = other[6..].parse().map_err(|_| Errno::ENOENT)?;
@@ -221,7 +261,7 @@ impl FileSystem for Devfs {
         if path != "/" {
             return Err(Errno::ENOTDIR);
         }
-        let mut entries: Vec<DirEntry> = ["console", "null", "tty"]
+        let mut entries: Vec<DirEntry> = ["console", "null", "random", "tty", "urandom", "zero"]
             .iter()
             .map(|name| DirEntry {
                 name: alloc::string::String::from(*name),

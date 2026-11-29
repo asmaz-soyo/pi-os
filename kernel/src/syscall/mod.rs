@@ -7,6 +7,8 @@
 mod fs;
 mod futex;
 mod misc;
+/// カーネルの中で使う乱数(/dev/urandom、AT_RANDOM)
+pub use misc::fill_random;
 mod mm;
 mod net;
 mod poll;
