@@ -349,7 +349,8 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     const BOOT_MIB: usize = 34; // FAT32 にはクラスタが 65525 個以上いる(1 クラスタ 512 バイトで約 33MiB)
     const BOOT_SECTORS: usize = BOOT_MIB * 2048;
     const EXT2_START: usize = BOOT_START + BOOT_SECTORS;
-    const EXT2_SECTORS: usize = 128 * 2048; // 128MiB(ユーザーランド、CPython、uv が入る大きさ)
+    // 256MiB:ユーザーランド、CPython、uv と、uv が入れる Python(展開して約 90MB)とそのキャッシュ
+    const EXT2_SECTORS: usize = 256 * 2048;
     let mut disk = vec![0u8; (EXT2_START + EXT2_SECTORS) * 512];
     let parts = [
         (0x0c, BOOT_START, BOOT_SECTORS),
