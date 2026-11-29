@@ -53,12 +53,12 @@ init: /bin/sh exited with status 0
 
 ## 必要なもの
 
-- Ubuntu、`qemu-system-arm`(`qemu-system-aarch64`)、`qemu-user`(互換テストの `qemu-aarch64`)、`gdb-multiarch`、`dosfstools`(FAT32 のイメージを作る `mkfs.fat`)
+- Ubuntu、`qemu-system-arm`(`qemu-system-aarch64`)、`qemu-user`(互換テストの `qemu-aarch64`)、`gdb-multiarch`、`dosfstools`(FAT32 のイメージを作る `mkfs.fat`)、`cmake`(txiki.js のビルド)
 - rustup(`rust-toolchain.toml` の nightly とターゲットが自動で入る)
 - zig 0.17(ユーザープログラムと QuickJS を aarch64-linux-musl の静的リンクでビルドする)
 
 ```bash
-sudo apt-get install -y qemu-system-arm qemu-user gdb-multiarch dosfstools
+sudo apt-get install -y qemu-system-arm qemu-user gdb-multiarch dosfstools cmake
 ```
 
 QuickJS のソースは `user/third_party/quickjs/`(MIT ライセンス)にある。

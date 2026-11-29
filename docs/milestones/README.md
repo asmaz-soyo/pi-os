@@ -40,3 +40,4 @@
 | スレッドと futex(musl の pthread、Rust の std::thread。ADR-0009) | 完了(CLONE_FS はまだ) | (未) |
 | シグナル(ハンドラ、sigaltstack、EINTR、SA_RESTART、sigsuspend、SIGPIPE) | 完了 | (未) |
 | OS 上の uv(venv、init、run、add、PyPI からの pip install、uv が配る Python の install と実行。そのための madvise、/proc/self/exe、eventfd、rlimit、flock、本物の vfork、statx、openat2、O_NONBLOCK、SEQPACKET、コピーオンライトの fork、プロセスグループ、copy_file_range、pidfd、memfd、epoll のエッジトリガ、例外の同期のシグナル、AT_HWCAP、複数セクタの I/O、group commit。ADR-0011、ADR-0012) | 完了 | `p2-uv` |
+| txiki.js(QuickJS + libuv。そのためのデマンドページング、/dev/urandom、clock_getres、CLONE_FS、alarm、/proc/self) | 完了 | `p2-txiki` |
