@@ -345,6 +345,16 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn rm_rf_removes_a_directory_with_many_files() {
+            // rm は少しずつ読みながら消す。300 項目でも残さない
+            let script = b"mkdir /tmp/many; cd /tmp/many
+                for i in $(seq 300); do : > file-with-a-long-name-$i; done
+                cd /; rm -rf /tmp/many && test ! -e /tmp/many";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn scripts_can_start_with_usr_bin_env() {
             // `#!/usr/bin/env <命令>`:PATH から命令を探して動かす(npm の npm-cli.js もこの形)
             let script = b"printf '#!/usr/bin/env sh\\necho via env\\n' > /tmp/e.sh; chmod +x /tmp/e.sh

@@ -340,21 +340,14 @@ pub fn getdents64(p: &mut Process, fd: u64, buf: u64, count: u64) -> Result<u64,
         return Err(Errno::ENOTDIR);
     }
     let path = f.path.clone().ok_or(Errno::EBADF)?;
-    let mut entries = alloc::vec![
-        vfs::DirEntry {
-            name: alloc::string::String::from("."),
-            kind: FileKind::Directory,
-            ino: 1
-        },
-        vfs::DirEntry {
-            name: alloc::string::String::from(".."),
-            kind: FileKind::Directory,
-            ino: 1
-        },
-    ];
-    entries.extend(p.vfs.readdir(&path)?);
-    let mut out = alloc::vec::Vec::new();
     let mut index = *f.offset.lock() as usize;
+    let mut snapshot = f.dir_snapshot.lock();
+    // 位置 0(開いたばかり、lseek 0、rewinddir)なら、一覧を読み直して取っておく
+    if index == 0 || snapshot.is_none() {
+        *snapshot = Some(list_dir(p, &path)?);
+    }
+    let entries = snapshot.as_ref().expect("just set");
+    let mut out = alloc::vec::Vec::new();
     while let Some(e) = entries.get(index) {
         // d_ino(8) d_off(8) d_reclen(2) d_type(1) 名前 NUL、8 バイト境界に切り上げ
         let reclen = (19 + e.name.len() + 1).div_ceil(8) * 8;
@@ -380,9 +373,28 @@ pub fn getdents64(p: &mut Process, fd: u64, buf: u64, count: u64) -> Result<u64,
         out.resize(out.len() + (reclen - 19 - e.name.len()), 0);
         index += 1;
     }
+    drop(snapshot);
     p.mem.copy_to_user(VirtAddr(buf), &out)?;
     *f.offset.lock() = index as u64;
     Ok(out.len() as u64)
+}
+
+/// ディレクトリの一覧(`.` と `..` を先に)
+fn list_dir(p: &Process, path: &str) -> Result<alloc::vec::Vec<vfs::DirEntry>, Errno> {
+    let mut entries = alloc::vec![
+        vfs::DirEntry {
+            name: alloc::string::String::from("."),
+            kind: FileKind::Directory,
+            ino: 1
+        },
+        vfs::DirEntry {
+            name: alloc::string::String::from(".."),
+            kind: FileKind::Directory,
+            ino: 1
+        },
+    ];
+    entries.extend(p.vfs.readdir(path)?);
+    Ok(entries)
 }
 
 fn readable(p: &Process, fd: u64) -> Result<Arc<OpenFile>, Errno> {
@@ -521,7 +533,8 @@ pub fn writev(p: &mut Process, fd: u64, iov: u64, count: u64) -> Result<u64, Err
 pub fn lseek(p: &mut Process, fd: u64, offset: i64, whence: u64) -> Result<u64, Errno> {
     let f = p.fds.get(fd)?;
     let st = f.file.stat();
-    if st.kind != FileKind::Regular {
+    // ディレクトリの位置は getdents64 の何項目目か(d_off と同じ)。rewinddir と seekdir が使う
+    if !matches!(st.kind, FileKind::Regular | FileKind::Directory) {
         return Err(Errno::ESPIPE);
     }
     let mut pos = f.offset.lock();

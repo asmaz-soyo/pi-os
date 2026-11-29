@@ -572,3 +572,57 @@ fn openat2_resolve_keeps_the_walk_inside_dirfd() {
     assert!(ok(openat2(&mut p, dir, b"new", create, 24)));
     assert!(ok(open(&mut p, b"/tmp/r/new", 0)));
 }
+
+#[test]
+fn removing_entries_while_reading_a_directory_skips_none() {
+    // rm -rf のやり方:少しずつ読みながら、読んだものを消す。残りが前に詰まっても飛ばさない
+    let (mut p, _) = process();
+    let dir = path(&mut p, b"/tmp/many");
+    assert_eq!(
+        call(&mut p, nr::MKDIRAT, [AT_FDCWD, dir, 0o755, 0, 0, 0]),
+        0
+    );
+    for i in 0..100 {
+        let name = std::format!("/tmp/many/file-{i:03}");
+        let fd = open(&mut p, name.as_bytes(), O_CREAT | O_WRONLY);
+        call(&mut p, nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    }
+    let fd = open(&mut p, b"/tmp/many", O_DIRECTORY);
+    let mut removed = 0;
+    loop {
+        // 1 回に数項目だけ(256 バイト)
+        let n = call(&mut p, nr::GETDENTS64, [fd, SCRATCH, 256, 0, 0, 0]);
+        assert!((n as i64) >= 0);
+        if n == 0 {
+            break;
+        }
+        let buf = get(&mut p, SCRATCH, n as usize);
+        let mut at = 0;
+        while at < buf.len() {
+            let reclen = u16::from_le_bytes([buf[at + 16], buf[at + 17]]) as usize;
+            let name = &buf[at + 19..at + reclen];
+            let end = name.iter().position(|&b| b == 0).unwrap();
+            let name = std::string::String::from_utf8(name[..end].to_vec()).unwrap();
+            if name != "." && name != ".." {
+                let full = path(&mut p, std::format!("/tmp/many/{name}").as_bytes());
+                assert_eq!(call(&mut p, nr::UNLINKAT, [AT_FDCWD, full, 0, 0, 0, 0]), 0);
+                removed += 1;
+            }
+            at += reclen;
+        }
+    }
+    assert_eq!(removed, 100);
+    let dir = path(&mut p, b"/tmp/many");
+    assert_eq!(
+        call(&mut p, nr::UNLINKAT, [AT_FDCWD, dir, AT_REMOVEDIR, 0, 0, 0]),
+        0
+    );
+    // 初めに戻す(lseek 0、rewinddir)と、読み直す
+    let fd2 = open(&mut p, b"/tmp", O_DIRECTORY);
+    let before = names(&mut p, fd2);
+    open(&mut p, b"/tmp/later", O_CREAT | O_WRONLY);
+    assert_eq!(call(&mut p, nr::LSEEK, [fd2, 0, 0, 0, 0, 0]), 0);
+    let after = names(&mut p, fd2);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(after.iter().any(|n| n == "later"));
+}

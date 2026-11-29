@@ -235,6 +235,9 @@ pub struct OpenFile {
     nonblock: core::sync::atomic::AtomicBool,
     /// flock で持っているロックのファイル(捨てられるときに外す)
     pub flock: SpinLock<Option<crate::fs::flock::Key>>,
+    /// ディレクトリを位置 0 から読み始めたときの一覧(getdents64 の続きはここから返す)。
+    /// 読みながら消しても(rm -rf)、残りが前に詰まって飛ばされないように
+    pub dir_snapshot: SpinLock<Option<Vec<DirEntry>>>,
 }
 
 /// 最後の fd が閉じられて開いたファイルが捨てられるとき、flock のロックを外す
@@ -261,6 +264,7 @@ impl OpenFile {
             append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
             nonblock: core::sync::atomic::AtomicBool::new(flags & O_NONBLOCK != 0),
             flock: SpinLock::new(None),
+            dir_snapshot: SpinLock::new(None),
         })
     }
 
@@ -273,6 +277,7 @@ impl OpenFile {
             append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
             nonblock: core::sync::atomic::AtomicBool::new(flags & O_NONBLOCK != 0),
             flock: SpinLock::new(None),
+            dir_snapshot: SpinLock::new(None),
         })
     }
 
