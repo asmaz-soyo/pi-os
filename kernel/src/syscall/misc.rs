@@ -108,6 +108,56 @@ pub fn sched_getscheduler(p: &mut Process, pid: u64) -> Result<u64, Errno> {
     })
 }
 
+/// sched_getparam(pid, param):`struct sched_param { int priority }` に、今の優先度(SCHED_OTHER は 0)
+pub fn sched_getparam(p: &mut Process, pid: u64, param: u64) -> Result<u64, Errno> {
+    if param == 0 {
+        return Err(Errno::EINVAL);
+    }
+    sched_target(p, pid)?;
+    p.mem
+        .copy_to_user(VirtAddr(param), &(p.rt_priority as i32).to_le_bytes())?;
+    Ok(0)
+}
+
+/// sched_setparam(pid, param):方針はそのままで、優先度を変える
+pub fn sched_setparam(p: &mut Process, pid: u64, param: u64) -> Result<u64, Errno> {
+    let policy = sched_getscheduler(p, pid)?;
+    sched_setscheduler(p, pid, policy, param)
+}
+
+/// capget(header, data):能力(capability)の組。Pi-OS の権限は uid で決まるので(ADR-0005)、
+/// root なら全部、ほかは何もない。版 1(32 ビット × 1 組)と版 2・3(× 2 組)を受け付ける。
+/// 知らない版なら、使える版(3)を header に書き戻して EINVAL(Linux と同じ:版を知るための呼び方)
+pub fn capget(p: &mut Process, header: u64, data: u64) -> Result<u64, Errno> {
+    const V1: u32 = 0x1998_0330;
+    const V2: u32 = 0x2007_1026;
+    const V3: u32 = 0x2008_0522;
+    let mut h = [0u8; 8];
+    p.mem.copy_from_user(VirtAddr(header), &mut h)?;
+    let version = u32::from_le_bytes(h[..4].try_into().expect("4 bytes"));
+    let sets = match version {
+        V1 => 1,
+        V2 | V3 => 2,
+        _ => {
+            p.mem.copy_to_user(VirtAddr(header), &V3.to_le_bytes())?;
+            return Err(Errno::EINVAL);
+        }
+    };
+    if data == 0 {
+        return Ok(0);
+    }
+    let all = if p.cred.euid == 0 { u32::MAX } else { 0 };
+    let mut out = alloc::vec::Vec::new();
+    for _ in 0..sets {
+        // { effective, permitted, inheritable }
+        out.extend(all.to_le_bytes());
+        out.extend(all.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+    }
+    p.mem.copy_to_user(VirtAddr(data), &out)?;
+    Ok(0)
+}
+
 /// prctl(option, arg2, ...):今は PR_SET_NAME(プロセスの名前を変える。/proc の Name に出る)だけ。
 pub fn prctl(p: &mut Process, option: u64, arg: u64) -> Result<u64, Errno> {
     const PR_SET_NAME: u64 = 15;

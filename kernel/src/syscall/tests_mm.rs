@@ -614,3 +614,76 @@ fn a_prot_none_reservation_becomes_usable_after_mprotect() {
         err(Errno::ENOMEM)
     );
 }
+
+#[test]
+fn sched_getparam_reports_the_realtime_priority() {
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, &0x7fu32.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::SCHED_GETPARAM, [0, SCRATCH, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        get(&mut p, SCRATCH, 4),
+        0u32.to_le_bytes(),
+        "SCHED_OTHER の優先度は 0"
+    );
+    put(&mut p, SCRATCH, &10u32.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::SCHED_SETSCHEDULER, [0, 1, SCRATCH, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, nr::SCHED_GETPARAM, [0, SCRATCH + 8, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(get(&mut p, SCRATCH + 8, 4), 10u32.to_le_bytes());
+    // sched_setparam は方針(FIFO)のまま優先度だけ変える
+    put(&mut p, SCRATCH, &20u32.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::SCHED_SETPARAM, [0, SCRATCH, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, nr::SCHED_GETPARAM, [0, SCRATCH + 8, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(get(&mut p, SCRATCH + 8, 4), 20u32.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::SCHED_GETPARAM, [0, 0, 0, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn capget_gives_root_every_capability_and_others_none() {
+    // 能力(capability)は Pi-OS では uid で決まる(root は全部)。版 3 は 32 ビット × 2 組
+    const V3: u32 = 0x2008_0522;
+    let (mut p, _) = process();
+    let mut hdr = V3.to_le_bytes().to_vec();
+    hdr.extend(0i32.to_le_bytes());
+    put(&mut p, SCRATCH, &hdr);
+    assert_eq!(
+        call(&mut p, nr::CAPGET, [SCRATCH, SCRATCH + 0x100, 0, 0, 0, 0]),
+        0
+    );
+    let data = get(&mut p, SCRATCH + 0x100, 24);
+    assert_eq!(&data[0..4], &u32::MAX.to_le_bytes(), "effective");
+    assert_eq!(&data[4..8], &u32::MAX.to_le_bytes(), "permitted");
+    assert_eq!(&data[8..12], &0u32.to_le_bytes(), "inheritable");
+    // 知らない版:使える版を書き戻して EINVAL
+    put(&mut p, SCRATCH, &[0u8; 8]);
+    assert_eq!(
+        call(&mut p, nr::CAPGET, [SCRATCH, 0, 0, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+    assert_eq!(get(&mut p, SCRATCH, 4), V3.to_le_bytes());
+    // root でなければ何もない
+    p.cred.euid = 1000;
+    put(&mut p, SCRATCH, &hdr);
+    assert_eq!(
+        call(&mut p, nr::CAPGET, [SCRATCH, SCRATCH + 0x100, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(get(&mut p, SCRATCH + 0x100, 24), [0u8; 24]);
+}

@@ -55,6 +55,7 @@
 | 86 | `timerfd_settime` | 4 |
 | 87 | `timerfd_gettime` | 2 |
 | 88 | `utimensat` | 4 |
+| 90 | `capget` | 2 |
 | 93 | `exit` | 1 |
 | 94 | `exit_group` | 1 |
 | 96 | `set_tid_address` | 1 |
@@ -65,8 +66,10 @@
 | 113 | `clock_gettime` | 2 |
 | 114 | `clock_getres` | 2 |
 | 115 | `clock_nanosleep` | 4 |
+| 118 | `sched_setparam` | 2 |
 | 119 | `sched_setscheduler` | 3 |
 | 120 | `sched_getscheduler` | 1 |
+| 121 | `sched_getparam` | 2 |
 | 123 | `sched_getaffinity` | 3 |
 | 124 | `sched_yield` | 0 |
 | 129 | `kill` | 2 |
@@ -129,4 +132,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 123 個
+合計 126 個

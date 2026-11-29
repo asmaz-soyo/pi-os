@@ -71,6 +71,7 @@ pub mod nr {
     pub const TIMERFD_SETTIME: u64 = 86;
     pub const TIMERFD_GETTIME: u64 = 87;
     pub const UTIMENSAT: u64 = 88;
+    pub const CAPGET: u64 = 90;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const SET_TID_ADDRESS: u64 = 96;
@@ -81,6 +82,8 @@ pub mod nr {
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_GETPARAM: u64 = 121;
     pub const SIGALTSTACK: u64 = 132;
     pub const SCHED_SETSCHEDULER: u64 = 119;
     pub const SCHED_GETSCHEDULER: u64 = 120;
@@ -313,6 +316,7 @@ table! {
         => |p, a| result(time::timerfd_settime(p, a[0], a[1], a[2], a[3]));
     nr::TIMERFD_GETTIME, "timerfd_gettime", 2 => |p, a| result(time::timerfd_gettime(p, a[0], a[1]));
     nr::UTIMENSAT, "utimensat", 4 => |p, a| result(fs::utimensat(p, a[0], a[1], a[2], a[3]));
+    nr::CAPGET, "capget", 2 => |p, a| result(misc::capget(p, a[0], a[1]));
     nr::EXIT, "exit", 1 => |p, a| Action::Exit(proc::exit_status(a[0]));
     nr::EXIT_GROUP, "exit_group", 1 => |p, a| Action::ExitGroup(proc::exit_status(a[0]));
     // フェーズ1はプロセスもスレッドも1つ
@@ -329,10 +333,12 @@ table! {
     nr::CLOCK_GETRES, "clock_getres", 2 => |p, a| result(misc::clock_getres(p, a[0], a[1]));
     nr::CLOCK_NANOSLEEP, "clock_nanosleep", 4
         => |p, a| result(time::clock_nanosleep(p, a[0], a[1], a[2]));
+    nr::SCHED_SETPARAM, "sched_setparam", 2 => |p, a| result(misc::sched_setparam(p, a[0], a[1]));
     nr::SCHED_SETSCHEDULER, "sched_setscheduler", 3
         => |p, a| result(misc::sched_setscheduler(p, a[0], a[1], a[2]));
     nr::SCHED_GETSCHEDULER, "sched_getscheduler", 1
         => |p, a| result(misc::sched_getscheduler(p, a[0]));
+    nr::SCHED_GETPARAM, "sched_getparam", 2 => |p, a| result(misc::sched_getparam(p, a[0], a[1]));
     nr::SCHED_GETAFFINITY, "sched_getaffinity", 3
         => |p, a| result(misc::sched_getaffinity(p, a[1], a[2]));
     nr::SCHED_YIELD, "sched_yield", 0 => |p, a| {
