@@ -319,6 +319,15 @@ fn fault_signal(frame: &mut TrapFrame) {
         })
         .flatten();
     if let Some(act) = handler {
+        // トレースのときは、ハンドラに配る例外も報告する(ハンドラが落とすと、どこで起きたか分からないので)
+        if kernel::syscall::TRACE.load(core::sync::atomic::Ordering::Relaxed) {
+            kernel::println!(
+                "[pi-os] user fault (to the handler of signal {sig}): {} at pc {:#x}, address {:#x}",
+                Esr(frame.esr),
+                frame.elr,
+                frame.far
+            );
+        }
         if deliver(pid, frame, sig, act, Some((code, addr))) {
             return;
         }

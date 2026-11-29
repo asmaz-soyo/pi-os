@@ -449,7 +449,8 @@ fn add_uv(stage: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Node.js(`target/node/node`)があれば、ディスクの /usr/bin/node に入れる。ビルドには 4 時間ほどかかるので、
+/// Node.js(`target/node/node`)があれば、ディスクの /usr/bin/node に入れる。npm(`target/node/npm`。
+/// Node.js のソースの deps/npm)があれば /usr/lib/node_modules/npm に入れ、/usr/bin/npm と npx からリンクする。ビルドには 4 時間ほどかかるので、
 /// ここではビルドしない(`user/third_party/node/README.md` の手順で作って置く)
 fn add_node(stage: &std::path::Path) -> Result<(), String> {
     let node = root().join("target/node/node");
@@ -459,6 +460,18 @@ fn add_node(stage: &std::path::Path) -> Result<(), String> {
     let bin = stage.join("usr/bin");
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
     std::fs::copy(&node, bin.join("node")).map_err(|e| e.to_string())?;
+    // npm(JavaScript なので、Node.js のソースの deps/npm をそのまま入れる)
+    let npm = root().join("target/node/npm");
+    if npm.exists() {
+        let lib = stage.join("usr/lib/node_modules/npm");
+        copy_tree(&npm, &lib)?;
+        for (name, target) in [("npm", "npm-cli.js"), ("npx", "npx-cli.js")] {
+            let link = bin.join(name);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(format!("../lib/node_modules/npm/bin/{target}"), &link)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 

@@ -59,6 +59,8 @@ fn main() {
             links.push((path, "busybox".to_string()));
         }
     }
+    // `#!/usr/bin/env node` のようなスクリプト(npm など)のため、Linux と同じ場所にも env を置く
+    links.push(("usr/bin/env".to_string(), "/bin/busybox".to_string()));
     collect(&root.join("rootfs"), "", &mut files, &mut links);
     std::fs::write(out.join("initramfs.tar"), tar(&files, &links)).unwrap();
 }

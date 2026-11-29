@@ -345,6 +345,15 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn scripts_can_start_with_usr_bin_env() {
+            // `#!/usr/bin/env <命令>`:PATH から命令を探して動かす(npm の npm-cli.js もこの形)
+            let script = b"printf '#!/usr/bin/env sh\\necho via env\\n' > /tmp/e.sh; chmod +x /tmp/e.sh
+                test \"$(/tmp/e.sh)\" = 'via env'";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn proc_self_exe_is_the_running_program() {
             // ls は BusyBox のアプレット(/bin/ls → /bin/busybox)なので、ls が見る自分の
             // /proc/self/exe は /bin/busybox を指す(readlink のアプレットは入れていない)。
