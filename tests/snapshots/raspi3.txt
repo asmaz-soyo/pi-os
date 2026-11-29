@@ -20,6 +20,7 @@ hello.py
 lib
 proc
 tmp
+usr
 pi-os:/$ cat /proc/version
 Pi-OS version 0.1.0 (aarch64)
 pi-os:/$ qjs
