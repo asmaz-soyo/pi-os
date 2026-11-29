@@ -390,7 +390,7 @@ table! {
     nr::BRK, "brk", 1 => |p, a| Action::Return(mm::brk(p, a[0]));
     nr::MUNMAP, "munmap", 2 => |p, a| result(mm::munmap(p, a[0], a[1]));
     // 断ると、libc は「新しく確保してコピー」に切り替える
-    nr::MREMAP, "mremap", 5 => |p, a| Action::Return(crate::Errno::ENOMEM.as_syscall_return());
+    nr::MREMAP, "mremap", 5 => |p, a| result(mm::mremap(p, a[0], a[1], a[2], a[3]));
     nr::CLONE, "clone", 5 => |p, a| proc::clone(p, a[0], a[1], a[2], a[3], a[4]);
     nr::EXECVE, "execve", 3 => |p, a| proc::execve(p, a[0], a[1], a[2]);
     nr::MMAP, "mmap", 6 => |p, a| result(mm::mmap(p, a[0], a[1], a[2], a[3], a[4], a[5]));

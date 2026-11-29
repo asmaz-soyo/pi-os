@@ -79,7 +79,11 @@ pub fn mmap(
     } else {
         // 場所はカーネルが選ぶ(下から順に。解放した場所はまだ再利用しない)
         // (ヒープと同じく、スレッドどうしで共有する位置)
-        let start = p.mem.mmap_next();
+        // 使っている所(MAP_FIXED や mremap で伸ばした所)は飛ばす
+        let mut start = p.mem.mmap_next();
+        while !p.mem.is_free(VirtAddr(start), VirtAddr(start + len)) {
+            start += PAGE_SIZE;
+        }
         p.mem.set_mmap_next(start + len + PAGE_SIZE); // 隣とくっつかないよう 1 ページ空ける
         start
     };
@@ -146,4 +150,76 @@ pub fn madvise(p: &mut Process, addr: u64, len: u64, advice: u64) -> Result<u64,
         p.mem.discard(VirtAddr(addr), page_up(len))?;
     }
     Ok(0)
+}
+
+const MREMAP_MAYMOVE: u64 = 1;
+const MREMAP_FIXED: u64 = 2;
+const MREMAP_DONTUNMAP: u64 = 4;
+
+/// mremap(old, old_size, new_size, flags, new_addr):マップの大きさを変える。
+/// 縮めるなら後ろを外す。伸ばすなら、後ろが空いていればその場で、MREMAP_MAYMOVE なら新しい場所に
+/// 動かして(中身はそのまま)。古い範囲にマップされていないページがあれば EFAULT(Linux と同じ)
+pub fn mremap(
+    p: &mut Process,
+    old: u64,
+    old_size: u64,
+    new_size: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
+        || !old.is_multiple_of(PAGE_SIZE)
+        || new_size == 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    // 決めた場所へ動かす(FIXED)と、古い方を残す(DONTUNMAP)は、まだない
+    if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let (old_size, new_size) = (page_up(old_size), page_up(new_size));
+    let mut pages = alloc::vec::Vec::new();
+    let mut at = old;
+    while at < old + old_size {
+        pages.push(p.mem.flags_at(VirtAddr(at)).ok_or(Errno::EFAULT)?);
+        at += PAGE_SIZE;
+    }
+    if new_size <= old_size {
+        p.mem.unmap(VirtAddr(old + new_size), old_size - new_size);
+        return Ok(old);
+    }
+    let last = *pages.last().expect("old_size is at least a page");
+    let (tail, grow) = (old + old_size, new_size - old_size);
+    if p.mem.is_free(VirtAddr(tail), VirtAddr(tail + grow)) {
+        p.mem.map_lazy(VirtAddr(tail), grow, last)?;
+        // 次の mmap が、伸ばした所を渡さないように
+        if p.mem.mmap_next() < tail + grow + PAGE_SIZE {
+            p.mem.set_mmap_next(tail + grow + PAGE_SIZE);
+        }
+        return Ok(old);
+    }
+    if flags & MREMAP_MAYMOVE == 0 {
+        return Err(Errno::ENOMEM);
+    }
+    // 新しい場所に、同じ権限で取り直して中身を写し、古い場所を外す
+    let mut dest = p.mem.mmap_next();
+    while !p.mem.is_free(VirtAddr(dest), VirtAddr(dest + new_size)) {
+        dest += PAGE_SIZE;
+    }
+    p.mem.set_mmap_next(dest + new_size + PAGE_SIZE);
+    for (i, f) in pages.iter().enumerate() {
+        p.mem
+            .map_lazy(VirtAddr(dest + i as u64 * PAGE_SIZE), PAGE_SIZE, *f)?;
+    }
+    p.mem.map_lazy(VirtAddr(dest + old_size), grow, last)?;
+    let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
+    for i in 0..pages.len() as u64 {
+        let (from, to) = (old + i * PAGE_SIZE, dest + i * PAGE_SIZE);
+        if !p.mem.is_backed(VirtAddr(from)) {
+            continue; // まだ触っていないページ:動かした先も 0 のまま
+        }
+        p.mem.copy_from_user(VirtAddr(from), &mut buf)?;
+        p.mem.load(VirtAddr(to), &buf)?;
+    }
+    p.mem.unmap(VirtAddr(old), old_size);
+    Ok(dest)
 }

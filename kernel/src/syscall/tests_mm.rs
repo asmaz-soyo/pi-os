@@ -203,11 +203,21 @@ fn madvise_free_and_other_hints_keep_the_contents() {
 }
 
 #[test]
-fn mremap_is_refused_so_libc_falls_back_to_copying() {
+fn mremap_moves_or_grows_and_says_efault_for_unmapped_memory() {
     let (mut p, _) = process();
+    put(&mut p, SCRATCH, b"move me");
+    // SCRATCH の後ろはふさがっている:MAYMOVE で動かすと、中身もついてくる
+    let to = call(&mut p, nr::MREMAP, [SCRATCH, 0x1000, 0x2000, 1, 0, 0]);
+    assert!((to as i64) > 0 && to != SCRATCH);
+    assert_eq!(get(&mut p, to, 7), b"move me");
+    // 動かしたので、古い場所はもうない(musl はこの EFAULT でスタックの終わりを見つける)
     assert_eq!(
-        call(&mut p, nr::MREMAP, [SCRATCH, 0x1000, 0x2000, 1, 0, 0]),
-        err(Errno::ENOMEM)
+        call(&mut p, nr::MREMAP, [SCRATCH, 0x1000, 0x2000, 0, 0, 0]),
+        err(Errno::EFAULT)
+    );
+    assert_eq!(
+        call(&mut p, nr::MREMAP, [to, 0x2000, 0x1000, 0x80, 0, 0]),
+        err(Errno::EINVAL)
     );
 }
 

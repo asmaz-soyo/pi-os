@@ -114,6 +114,21 @@ impl UserMemory {
         Ok(Self::wrap(self.inner.lock().fork(space)?))
     }
 
+    /// ページ `va` にフレームがあるか(触ったら用意するだけのページは false)
+    pub fn is_backed(&self, va: VirtAddr) -> bool {
+        self.inner.lock().pages.contains(&va.align_down().0)
+    }
+
+    /// ページ `va` の権限(何もなければ None)
+    pub fn flags_at(&mut self, va: VirtAddr) -> Option<MapFlags> {
+        self.inner.lock().flags_at(va)
+    }
+
+    /// `start..end` が空いているか(mremap がその場で伸ばせるか)
+    pub fn is_free(&self, start: VirtAddr, end: VirtAddr) -> bool {
+        self.inner.lock().is_free(start, end)
+    }
+
     /// 触ったときに 0 のページを用意する範囲にする(名前のない mmap)
     pub fn map_lazy(&mut self, va: VirtAddr, len: u64, flags: MapFlags) -> Result<(), Errno> {
         self.inner.lock().map_lazy(va, len, flags)
@@ -471,6 +486,25 @@ impl Space {
     pub fn is_mapped(&self, va: VirtAddr) -> bool {
         let page = va.align_down().0;
         self.pages.contains(&page) || matches!(self.areas.get(page), Some(Some(_)))
+    }
+
+    /// ページ `va` の(本当の)権限。コピーオンライトのページは書ける。何もなければ None
+    pub fn flags_at(&mut self, va: VirtAddr) -> Option<MapFlags> {
+        let page = va.align_down();
+        if self.pages.contains(&page.0) {
+            let (_, flags) = self.space.translate(page)?;
+            return Some(MapFlags {
+                write: flags.write || self.cow.contains(&page.0),
+                ..flags
+            });
+        }
+        self.areas.get(page.0).flatten()
+    }
+
+    /// `start..end` に、マップしたページも、予約や触ったら用意する範囲もないか
+    pub fn is_free(&self, start: VirtAddr, end: VirtAddr) -> bool {
+        self.pages.range(start.0..end.0).next().is_none()
+            && !self.areas.0.range(..end.0).any(|(_, (e, _))| *e > start.0)
     }
 
     /// ユーザーのアドレス `va` を含むページの中身と、その中の位置。権限を確かめる。
