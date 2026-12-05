@@ -2,7 +2,7 @@
 //!
 //! - startup:起動時に 1 回(restart = "on-failure" なら、0 で終わるか上限まで動かし直す)
 //! - every:timerfd を epoll で待ち、満了のたびに動かす
-//! - gpio:`/dev/gpio/N` を epoll で待ち、割り込みのたびに動かす
+//! - gpio:`/dev/gpio/N` にエッジ(rising / falling / both)を書き、epoll で待ち、割り込みのたびに動かす
 //!
 //! すべてのサービスが上限に達するか終わったら、動かした回数の合計を終了ステータスにして終わる。
 //! epoll と timerfd は Rust の標準ライブラリにないので、libc(musl)の関数を直接呼ぶ(依存クレートなし)。
@@ -20,7 +20,7 @@ mod sys {
     pub const EPOLL_CTL_ADD: c_int = 1;
     pub const EPOLL_CTL_DEL: c_int = 2;
     pub const CLOCK_MONOTONIC: c_int = 1;
-    pub const O_RDONLY: c_int = 0;
+    pub const O_RDWR: c_int = 2;
 
     /// AArch64 の `struct epoll_event` は詰めずに 16 バイト(x86_64 だけ packed)
     #[repr(C)]
@@ -55,6 +55,7 @@ mod sys {
         ) -> c_int;
         pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, len: usize) -> isize;
     }
 }
 
@@ -151,12 +152,21 @@ fn main() {
                 add(ep, r.fd, i);
                 active += 1;
             }
-            Trigger::Gpio(n) => {
+            Trigger::Gpio(n, edge) => {
                 let p = CString::new(format!("/dev/gpio/{n}")).unwrap();
                 // SAFETY: p は NUL で終わる文字列
-                r.fd = unsafe { sys::open(p.as_ptr(), sys::O_RDONLY) };
+                r.fd = unsafe { sys::open(p.as_ptr(), sys::O_RDWR) };
                 if r.fd < 0 {
                     eprintln!("svcman: cannot open /dev/gpio/{n}");
+                    r.done = true;
+                    continue;
+                }
+                // エッジの名前を書いて、割り込むきっかけを決める。決められなければ、設定どおりには
+                // 動かせないので見張らない
+                let name = edge.name();
+                // SAFETY: name は生きている文字列
+                if unsafe { sys::write(r.fd, name.as_ptr().cast(), name.len()) } < 0 {
+                    eprintln!("svcman: cannot set /dev/gpio/{n} to {name}");
                     r.done = true;
                     continue;
                 }

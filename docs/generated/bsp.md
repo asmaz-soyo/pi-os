@@ -39,6 +39,7 @@ BSP は「どのドライバをどのアドレスで使うか」の配線だけ�
 | `init_devices` | ✓ | ✓ |
 | `uart_rx_irq` | ✓ | (既定) |
 | `gpio_take_pending` | ✓ | (既定) |
+| `gpio_set_edge` | ✓ | (既定) |
 
 ## アドレスなどの定数
 

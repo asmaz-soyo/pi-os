@@ -54,6 +54,11 @@ pub trait Board: 'static {
     fn gpio_take_pending() -> u32 {
         0
     }
+    /// GPIO の線 `line` がどのエッジで割り込むかを決める(`/dev/gpio/N` への書き込み)。
+    /// できない線やボードは false
+    fn gpio_set_edge(_line: usize, _edge: hal::gpio::Edge) -> bool {
+        false
+    }
 
     type Console: Console + Send;
     type Intc: IrqController + Send;
@@ -555,6 +560,7 @@ fn start_timer<B: Board>() {
             .register(irq, "gpio", gpio_irq::<B>)
             .expect("gpio irq number is valid");
         B::intc().lock().enable(irq);
+        kernel::gpio::GPIO.use_edge_setter(B::gpio_set_edge);
     }
     kernel::time::CLOCK.start(&mut GenericTimer, B::TIMER_HZ);
     kernel::time::set_alarm(|ns| kernel::time::CLOCK.request_wake_ns(&mut GenericTimer, ns));

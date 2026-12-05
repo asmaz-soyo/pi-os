@@ -5,7 +5,8 @@
 //! exec = "/bin/プログラム 引数"
 //! trigger = "startup"            # 起動時に 1 回
 //! trigger = { every = "50ms" }   # 一定間隔で。単位は ms か s
-//! trigger = { gpio = 3 }         # GPIO の割り込みのたびに
+//! trigger = { gpio = 3 }         # GPIO の割り込みのたびに(立ち上がりのエッジ)
+//! trigger = { gpio = 17, edge = "falling" }  # エッジは rising / falling / both
 //! restart = "on-failure"         # 0 以外で終わったら起動し直す
 //! max_runs = 3                   # 動かす回数の上限(周期と再起動の両方に効く)
 //! ```
@@ -16,8 +17,33 @@ pub enum Trigger {
     Startup,
     /// ミリ秒ごと
     Every(u64),
-    /// GPIO の線の番号
-    Gpio(u32),
+    /// GPIO の線の番号と、割り込むエッジ
+    Gpio(u32, Edge),
+}
+
+/// GPIO のどのエッジで割り込むか(既定は立ち上がり)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Rising,
+    Falling,
+    Both,
+}
+
+impl Edge {
+    /// `/dev/gpio/N` に書く名前
+    pub fn name(self) -> &'static str {
+        match self {
+            Edge::Rising => "rising",
+            Edge::Falling => "falling",
+            Edge::Both => "both",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        [Edge::Rising, Edge::Falling, Edge::Both]
+            .into_iter()
+            .find(|e| e.name() == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,14 +116,27 @@ fn quoted(value: &str) -> Option<&str> {
     value.strip_prefix('"')?.strip_suffix('"')
 }
 
-/// `"startup"`、`{ every = "50ms" }`、`{ gpio = 3 }`
+/// `"startup"`、`{ every = "50ms" }`、`{ gpio = 3 }`、`{ gpio = 17, edge = "falling" }`
 fn trigger(value: &str) -> Option<Trigger> {
     if quoted(value) == Some("startup") {
         return Some(Trigger::Startup);
     }
     let inner = value.strip_prefix('{')?.strip_suffix('}')?;
-    let (key, v) = inner.split_once('=')?;
+    let (first, rest) = match inner.split_once(',') {
+        Some((a, b)) => (a, Some(b)),
+        None => (inner, None),
+    };
+    let (key, v) = first.split_once('=')?;
     let v = v.trim();
+    // 2 つ目の項目は gpio の edge だけ
+    if let Some(rest) = rest {
+        let (k, e) = rest.split_once('=')?;
+        if key.trim() != "gpio" || k.trim() != "edge" {
+            return None;
+        }
+        let edge = Edge::parse(quoted(e.trim())?)?;
+        return v.parse().ok().map(|n| Trigger::Gpio(n, edge));
+    }
     match key.trim() {
         "every" => {
             let d = quoted(v)?;
@@ -108,7 +147,7 @@ fn trigger(value: &str) -> Option<Trigger> {
             };
             (ms > 0).then_some(Trigger::Every(ms))
         }
-        "gpio" => v.parse().ok().map(Trigger::Gpio),
+        "gpio" => v.parse().ok().map(|n| Trigger::Gpio(n, Edge::Rising)),
         _ => None,
     }
 }
@@ -150,8 +189,26 @@ restart = "on-failure"
         assert_eq!(s[1].exec, ["/bin/qjs", "/bin/greet.js"]);
         assert_eq!(s[1].trigger, Trigger::Every(30));
         assert_eq!(s[1].max_runs, 3);
-        assert_eq!(s[2].trigger, Trigger::Gpio(3));
+        assert_eq!(s[2].trigger, Trigger::Gpio(3, Edge::Rising));
         assert!(s[2].restart_on_failure);
+    }
+
+    #[test]
+    fn a_gpio_trigger_may_name_the_edge() {
+        let conf = |t: &str| parse(&format!("[service.a]\nexec = \"/x\"\ntrigger = {t}\n"));
+        let gpio = |t: &str| conf(t).map(|s| s[0].trigger.clone());
+        assert_eq!(
+            gpio(r#"{ gpio = 17, edge = "falling" }"#),
+            Ok(Trigger::Gpio(17, Edge::Falling))
+        );
+        assert_eq!(
+            gpio(r#"{ gpio = 4, edge = "both" }"#),
+            Ok(Trigger::Gpio(4, Edge::Both))
+        );
+        assert_eq!(gpio("{ gpio = 4 }"), Ok(Trigger::Gpio(4, Edge::Rising)));
+        assert!(conf(r#"{ gpio = 4, edge = "down" }"#).is_err());
+        assert!(conf(r#"{ every = "1s", edge = "both" }"#).is_err());
+        assert_eq!(Edge::Falling.name(), "falling");
     }
 
     #[test]

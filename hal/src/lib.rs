@@ -6,6 +6,7 @@ extern crate std;
 pub mod addr;
 pub mod block;
 pub mod console;
+pub mod gpio;
 pub mod irq;
 pub mod mmio;
 pub mod mmu;

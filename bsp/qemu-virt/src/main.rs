@@ -110,6 +110,15 @@ impl boot::Board for Board {
     fn gpio_take_pending() -> u32 {
         GPIO_CTRL.lock().take_pending()
     }
+
+    /// PL061 の線は 8 本
+    fn gpio_set_edge(line: usize, edge: hal::gpio::Edge) -> bool {
+        if line >= 8 {
+            return false;
+        }
+        GPIO_CTRL.lock_irqsave().set_edge(line as u32, edge);
+        true
+    }
 }
 
 /// `arch_aarch64::boot` の `_start` から呼ばれる。`dtb` はデバイスツリーの物理アドレス。
