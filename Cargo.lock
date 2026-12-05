@@ -107,6 +107,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "devicetree"
+version = "0.1.0"
+
+[[package]]
 name = "fatimg"
 version = "0.1.0"
 
