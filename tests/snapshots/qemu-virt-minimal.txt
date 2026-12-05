@@ -17,8 +17,11 @@ pi-os:/$ busybox nc 127.0.0.1 1
 nc: socket: Address family not supported by protocol
 [exit 1]
 pi-os:/$ ls /boot
-/boot: No such file or directory
-[exit 1]
+pi-os:/$ cat /proc/filesystems
+nodev	proc
+	ext2
+	ext3
+nodev	tmpfs
 pi-os:/$ cat /proc/pios/trace
 /proc/pios/trace: No such file or directory
 [exit 1]

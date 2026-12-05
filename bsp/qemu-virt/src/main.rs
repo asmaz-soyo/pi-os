@@ -300,6 +300,20 @@ JS
     }
 
     #[test_case]
+    fn the_boot_partition_can_be_unmounted_and_mounted_again() {
+        // /dev/vda1 は FAT32(/boot)、/dev/vda2 は ext2(ルート)。-t を省くと、BusyBox は
+        // /proc/filesystems の種類を順に試す(ext2 と ext3 は中身を見て断り、vfat で開ける)
+        let script = b"test -e /boot/config.txt || exit 3
+            umount /boot && test ! -e /boot/config.txt || exit 4
+            mount /dev/vda1 /boot && test -e /boot/config.txt || exit 5
+            grep -q '^/dev/vda1 /boot vfat ' /proc/mounts || exit 6
+            mkdir -p /tmp/again; mount /dev/vda2 /tmp/again 2>/dev/null && exit 7
+            mount -t ext2 /dev/vda2 /tmp/again 2>&1 | grep -q busy";
+        let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+        assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+    }
+
+    #[test_case]
     fn eth0_gets_an_ipv6_address_by_slaac() {
         // QEMU のユーザーモードのネットワークは、ルーター要請に広告(プレフィックス fec0::/64)で答える。
         // アドレスはプレフィックスと、MAC 52:54:00:12:34:56 から作る EUI-64

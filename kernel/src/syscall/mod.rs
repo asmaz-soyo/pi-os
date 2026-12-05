@@ -40,6 +40,8 @@ pub mod nr {
     pub const SYMLINKAT: u64 = 36;
     pub const LINKAT: u64 = 37;
     pub const RENAMEAT: u64 = 38;
+    pub const UMOUNT2: u64 = 39;
+    pub const MOUNT: u64 = 40;
     pub const STATFS: u64 = 43;
     pub const FSTATFS: u64 = 44;
     pub const FTRUNCATE: u64 = 46;
@@ -307,6 +309,8 @@ table! {
     nr::SYMLINKAT, "symlinkat", 3 => |p, a| result(fs::symlinkat(p, a[0], a[1], a[2]));
     nr::LINKAT, "linkat", 5 => |p, a| result(fs::linkat(p, a[0], a[1], a[2], a[3], a[4]));
     nr::RENAMEAT, "renameat", 4 => |p, a| result(fs::renameat2(p, a[0], a[1], a[2], a[3], 0));
+    nr::UMOUNT2, "umount2", 2 => |p, a| result(fs::umount2(p, a[0], a[1]));
+    nr::MOUNT, "mount", 5 => |p, a| result(fs::mount(p, a[0], a[1], a[2], a[3]));
     nr::STATFS, "statfs", 2 => |p, a| result(fs::statfs(p, a[0], a[1]));
     nr::FSTATFS, "fstatfs", 2 => |p, a| result(fs::fstatfs(p, a[0], a[1]));
     nr::FTRUNCATE, "ftruncate", 2 => |p, a| result(fs::ftruncate(p, a[0], a[1]));
@@ -566,6 +570,8 @@ mod tests_link;
 #[cfg(test)]
 mod tests_mm;
 #[cfg(test)]
+mod tests_mount;
+#[cfg(test)]
 mod tests_pipe;
 #[cfg(test)]
 mod tests_proc;
@@ -681,7 +687,7 @@ pub(crate) mod tests {
         crate::fs::tar::tests::set_mode(&mut tar, "bin/script", 0o755);
         let root = Initramfs::new(Box::leak(tar.into_boxed_slice())).unwrap();
         let console = Arc::new(ConsoleFile::new(Box::new(out.clone())));
-        let mut vfs = Vfs::new(Arc::new(root));
+        let vfs = Vfs::new(Arc::new(root));
         vfs.mount("/dev", Arc::new(Devfs::new(console.clone())));
         vfs.mount("/tmp", Arc::new(crate::fs::tmpfs::Tmpfs::new()));
         let loaded = Loaded {

@@ -123,7 +123,8 @@ fn meminfo() -> String {
 }
 
 /// /proc/mounts:「デバイス マウント先 種類 オプション 0 0」
-fn mounts() -> String {
+/// /proc/mounts の中身
+pub fn mounts_text() -> String {
     let mut text = String::new();
     for (source, target, kind) in crate::fs::mounts() {
         text.push_str(&format!("{source} {target} {kind} rw 0 0\n"));
@@ -318,7 +319,8 @@ impl FileSystem for Procfs {
             "/pios/tcp" => file(tcp_table(&crate::net::inet::own_tcp_table())),
             "/uptime" => file(uptime()),
             "/meminfo" => file(meminfo()),
-            "/mounts" => file(mounts()),
+            "/mounts" => file(mounts_text()),
+            "/filesystems" => file(crate::fs::types::filesystems_text()),
             "/interrupts" => file(interrupts(
                 &crate::irq::IRQS.counts(),
                 (crate::percpu::ONLINE.count() as usize).max(1),
@@ -402,11 +404,17 @@ impl FileSystem for Procfs {
         let path = resolve_self(path);
         match path.as_str() {
             "/" => {
-                let mut entries: Vec<DirEntry> =
-                    ["interrupts", "meminfo", "mounts", "uptime", "version"]
-                        .iter()
-                        .map(|n| entry(n, FileKind::Regular))
-                        .collect();
+                let mut entries: Vec<DirEntry> = [
+                    "filesystems",
+                    "interrupts",
+                    "meminfo",
+                    "mounts",
+                    "uptime",
+                    "version",
+                ]
+                .iter()
+                .map(|n| entry(n, FileKind::Regular))
+                .collect();
                 entries.push(entry("pios", FileKind::Directory));
                 entries.push(entry("self", FileKind::Symlink));
                 entries.push(entry("thread-self", FileKind::Symlink));

@@ -595,11 +595,13 @@ pub fn minimal_elf(bsp: Bsp) -> String {
     format!("{MINIMAL_TARGET_DIR}/{TARGET}/debug/{}", bsp.crate_name())
 }
 
-/// 機能を外したカーネルで:TCP/IP のソケットは作れない、/boot(FAT32)は無い、トレースは無い。
+/// 機能を外したカーネルで:TCP/IP のソケットは作れない、/boot に FAT32 はマウントされない
+/// (マウント先の空のディレクトリだけ)、vfat は種類の一覧に無い、トレースは無い。
 /// それでも JS は動く
 pub const MINIMAL_SCRIPT: &[(&str, &str)] = &[
     ("$ ", "busybox nc 127.0.0.1 1\r"),
     ("$ ", "ls /boot\r"),
+    ("$ ", "cat /proc/filesystems\r"),
     ("$ ", "cat /proc/pios/trace\r"),
     ("$ ", "exit\r"),
 ];

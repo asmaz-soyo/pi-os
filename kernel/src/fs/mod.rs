@@ -16,6 +16,7 @@ pub mod procfs;
 pub mod tar;
 pub mod timerfd;
 pub mod tmpfs;
+pub mod types;
 pub mod vfs;
 
 /// マウントしたものの記録:(デバイス、マウント先、種類)。/proc/mounts が見せる
@@ -37,6 +38,16 @@ pub fn record_mount(source: &str, target: &str, kind: &str) {
         String::from(target),
         String::from(kind),
     ));
+}
+
+/// マウントを外したことを記録する
+pub fn forget_mount(target: &str) {
+    MOUNTS.lock().retain(|(_, t, _)| t != target);
+}
+
+/// `source`(ブロックデバイス)が、どこかにマウントされているか
+pub fn is_mounted_source(source: &str) -> bool {
+    MOUNTS.lock().iter().any(|(s, _, _)| s == source)
 }
 
 /// マウントの一覧:(デバイス、マウント先、種類)

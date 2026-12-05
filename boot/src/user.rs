@@ -633,7 +633,19 @@ fn vfs() -> (Arc<Vfs>, Arc<dyn File>) {
         let root_at = mounts
             .iter()
             .position(|(_, at, fs)| *at == "/mnt" && fs.lookup("/bin/sh").is_ok());
-        let mut vfs = match root_at {
+        // mount -t tmpfs も、中身をフレームに置く(物理メモリの半分まで)
+        kernel::fs::types::register(kernel::fs::types::FsType {
+            name: "tmpfs",
+            nodev: true,
+            open: |_| {
+                let half = kernel::mm::frame_stats().1 / 2;
+                Ok(Arc::new(kernel::fs::tmpfs::Tmpfs::with_memory(
+                    &KERNEL_PHYS,
+                    half,
+                )))
+            },
+        });
+        let vfs = match root_at {
             Some(i) => {
                 let (dev, _, fs) = mounts.remove(i);
                 kernel::println!("ext2: {dev} mounted on /");
@@ -695,6 +707,8 @@ fn disk_filesystems() -> alloc::vec::Vec<(alloc::string::String, &'static str, A
         let dev =
             kernel::block::PartitionDevice::new(disk.clone(), part.start as u64, part.count as u64);
         let dev = kernel::block::shared(Box::new(dev));
+        // /dev/vda1 のように見せ、mount(2) でも引けるようにする
+        kernel::block::register(&alloc::format!("vda{}", i + 1), dev.clone());
         let name = alloc::format!("/dev/vda{}", i + 1);
         let opened: Result<(&'static str, Arc<dyn FileSystem>), Errno> = match part.kind {
             #[cfg(feature = "fat32")]

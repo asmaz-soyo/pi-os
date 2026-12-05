@@ -491,10 +491,12 @@ mod tests {
         let (na, nb) = (pty_of(&*a).unwrap().index(), pty_of(&*b).unwrap().index());
         assert_ne!(na, nb);
         assert!(find(na).is_some() && find(nb).is_some());
-        // マスターを閉じると番号が空く(次に開く人が使い直す。ほかのテストと同時に動くので、
-        // 誰が使うかまでは確かめない)
+        // マスターを閉じると、その pty は消えて番号が空く。ほかのテストと同時に動くので、空いた番号を
+        // すぐ別の pty が使うことがある:「番号に何もない」ではなく「閉じた pty が残っていない」を見る
+        let old = Arc::downgrade(&find(na).unwrap());
         drop(a);
-        assert!(find(na).is_none());
+        assert!(old.upgrade().is_none());
+        assert!(find(na).is_none_or(|p| !core::ptr::eq(Arc::as_ptr(&p), old.as_ptr())));
         assert!(indices().contains(&nb));
     }
 

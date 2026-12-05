@@ -21,6 +21,8 @@
 | 36 | `symlinkat` | 3 |
 | 37 | `linkat` | 5 |
 | 38 | `renameat` | 4 |
+| 39 | `umount2` | 2 |
+| 40 | `mount` | 5 |
 | 43 | `statfs` | 2 |
 | 44 | `fstatfs` | 2 |
 | 46 | `ftruncate` | 2 |
@@ -149,4 +151,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 143 個
+合計 145 個

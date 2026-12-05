@@ -247,6 +247,79 @@ pub fn openat2(p: &mut Process, dirfd: u64, path: u64, how: u64, size: u64) -> R
 const AT_REMOVEDIR: u64 = 0x200;
 
 /// mkdirat(dirfd, path, mode)
+/// mount の flags
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
+
+/// 文字列の引数(NUL まで。UTF-8 でなければ EINVAL)
+fn str_arg(p: &mut Process, ptr: u64) -> Result<alloc::string::String, Errno> {
+    let raw = p.mem.read_cstr(VirtAddr(ptr), PATH_MAX)?;
+    alloc::string::String::from_utf8(raw).map_err(|_| Errno::EINVAL)
+}
+
+/// mount(source, target, fstype, flags, data):`target` のディレクトリに、種類 `fstype` の
+/// ファイルシステムをつなぐ。root だけ(Linux の CAP_SYS_ADMIN)。
+/// - 種類は登録表(`fs::types`)から引く。知らなければ ENODEV
+/// - ブロックデバイスを使う種類は `source`(`/dev/vda2`)を開く。もうマウントしているデバイスは
+///   EBUSY(同じ ext2 を 2 つ開くと、互いの書き込みを知らずに壊すため)
+/// - MS_REMOUNT(設定のつけ直し)は受け付けて何もしない。bind と move はまだない(EINVAL)。
+///   `data`(オプションの文字列)は見ない
+pub fn mount(
+    p: &mut Process,
+    source: u64,
+    target: u64,
+    fstype: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    if p.cred.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    let target = path_arg(p, AT_FDCWD as u64, target)?;
+    let target = p.vfs.resolve_path(&target, true)?;
+    if p.vfs.lookup(&target)?.stat().kind != FileKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    if flags & MS_REMOUNT != 0 {
+        return Ok(0);
+    }
+    if flags & (MS_BIND | MS_MOVE) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let fstype = str_arg(p, fstype)?;
+    let kind = crate::fs::types::find(&fstype)?;
+    let source = if source == 0 {
+        alloc::string::String::from("none")
+    } else {
+        str_arg(p, source)?
+    };
+    if !kind.nodev && crate::fs::is_mounted_source(&source) {
+        return Err(Errno::EBUSY);
+    }
+    let fs = (kind.open)(&source)?;
+    p.vfs.mount(&target, fs);
+    crate::fs::record_mount(&source, &target, &fstype);
+    Ok(0)
+}
+
+/// umount2(target, flags):マウントを外す。外す前に、書いていないものをディスクに書く。
+/// マウントポイントでなければ EINVAL、ルートや下にマウントがあるものは EBUSY。
+/// (Linux は開いているファイルがあっても EBUSY にするが、ここではまだ数えていない。
+/// 開いたままのファイルは、外したあとも読み書きできる)
+pub fn umount2(p: &mut Process, target: u64, _flags: u64) -> Result<u64, Errno> {
+    if p.cred.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    let target = path_arg(p, AT_FDCWD as u64, target)?;
+    let target = p.vfs.resolve_path(&target, true)?;
+    let fs = p.vfs.unmount(&target)?;
+    crate::fs::forget_mount(&target);
+    fs.commit()?;
+    fs.sync()?;
+    crate::block::sync_all()?;
+    Ok(0)
+}
+
 pub fn mkdirat(p: &mut Process, dirfd: u64, path: u64, mode: u64) -> Result<u64, Errno> {
     let path = path_arg(p, dirfd, path)?;
     p.vfs.mkdir(&path, mode as u32 & 0o7777 & !p.umask())?;

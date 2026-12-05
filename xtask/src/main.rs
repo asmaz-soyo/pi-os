@@ -396,6 +396,11 @@ fn make_disk(path: &str, overlay: &[(&str, String)]) -> Result<(), String> {
     for (rel, content) in overlay {
         std::fs::write(stage.join(rel), content).map_err(|e| e.to_string())?;
     }
+    // カーネルが起動時にマウントする場所の、空のディレクトリ(Linux と同じく、マウント先は
+    // ディレクトリでなければならない。無いと umount /boot のあと mount し直せない)
+    for dir in ["boot", "dev", "proc", "tmp"] {
+        std::fs::create_dir_all(stage.join(dir)).map_err(|e| e.to_string())?;
+    }
     let ext2 = full.with_extension("ext2");
     // 先に空のファイルを作っておくと、mke2fs が「Creating regular file」と言わない
     std::fs::write(&ext2, b"").map_err(|e| e.to_string())?;

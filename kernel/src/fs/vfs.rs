@@ -610,9 +610,13 @@ pub struct Resolve {
     pub in_root: bool,
 }
 
+/// マウントの表の 1 行:(マウント先, ファイルシステム, 番号(st_dev))
+type Mount = (String, Arc<dyn FileSystem>, u64);
+
 pub struct Vfs {
-    /// (マウント先, ファイルシステム, 番号(st_dev))
-    mounts: Vec<(String, Arc<dyn FileSystem>, u64)>,
+    /// マウントの表(長いマウント先から順に並べる)。動いている間も mount / umount で変わるので
+    /// ロックに入れる。引くときは Arc を複製してすぐ放す(ファイルシステムの操作の間は持たない)
+    mounts: crate::sync::SpinLock<Vec<Mount>>,
     /// dentry キャッシュ:リンクを含まない絶対パス → (実体, 種類)。見つかったものだけを覚える。
     /// 名前を変える操作(作る、消す、動かす、リンク)は全部 Vfs を通るので、そこで古い項目を消す
     dentries: crate::sync::SpinLock<Dentries>,
@@ -627,16 +631,56 @@ const DENTRY_LIMIT: usize = 1024;
 impl Vfs {
     pub fn new(root: Arc<dyn FileSystem>) -> Self {
         Self {
-            mounts: alloc::vec![(String::from("/"), root, next_device())],
+            mounts: crate::sync::SpinLock::new(alloc::vec![(
+                String::from("/"),
+                root,
+                next_device()
+            )]),
             dentries: crate::sync::SpinLock::new(alloc::collections::BTreeMap::new()),
         }
     }
 
-    pub fn mount(&mut self, at: &str, fs: Arc<dyn FileSystem>) {
-        self.mounts.push((String::from(at), fs, next_device()));
-        self.mounts
-            .sort_by_key(|(p, _, _)| core::cmp::Reverse(p.len()));
+    /// `at`(リンクを含まない絶対パス)に `fs` をマウントする
+    pub fn mount(&self, at: &str, fs: Arc<dyn FileSystem>) {
+        {
+            let mut mounts = self.mounts.lock();
+            mounts.push((String::from(at), fs, next_device()));
+            mounts.sort_by_key(|(p, _, _)| core::cmp::Reverse(p.len()));
+        }
         self.dentries.lock().clear();
+    }
+
+    /// `at` がマウントポイントか
+    pub fn is_mount_point(&self, at: &str) -> bool {
+        self.mounts.lock().iter().any(|(p, _, _)| p == at)
+    }
+
+    /// `at` のマウントを外し、外したファイルシステムを返す。マウントポイントでなければ EINVAL、
+    /// ルートや、下にまだマウントがあるものは EBUSY
+    pub fn unmount(&self, at: &str) -> Result<Arc<dyn FileSystem>, Errno> {
+        let fs = {
+            let mut mounts = self.mounts.lock();
+            let i = mounts
+                .iter()
+                .position(|(p, _, _)| p == at)
+                .ok_or(Errno::EINVAL)?;
+            let below = alloc::format!("{at}/");
+            if at == "/" || mounts.iter().any(|(p, _, _)| p.starts_with(&below)) {
+                return Err(Errno::EBUSY);
+            }
+            mounts.remove(i).1
+        };
+        self.dentries.lock().clear();
+        Ok(fs)
+    }
+
+    /// マウントしているファイルシステム(ロックを持たずに順に操作するための写し)
+    fn filesystems(&self) -> Vec<Arc<dyn FileSystem>> {
+        self.mounts
+            .lock()
+            .iter()
+            .map(|(_, fs, _)| fs.clone())
+            .collect()
     }
 
     /// `path` のあるファイルシステムの番号(stat の st_dev)。マウントごとに違う
@@ -646,8 +690,9 @@ impl Vfs {
         let (fs, _) = self.resolve(&path)?;
         let dev = self
             .mounts
+            .lock()
             .iter()
-            .find(|(_, m, _)| core::ptr::addr_eq(Arc::as_ptr(m), fs as *const dyn FileSystem))
+            .find(|(_, m, _)| Arc::ptr_eq(m, &fs))
             .map(|(_, _, dev)| *dev)
             .ok_or(Errno::ENOENT)?;
         Ok(dev)
@@ -663,7 +708,7 @@ impl Vfs {
 
     /// マウントしているすべてのファイルシステムの、まとめていた変更をコミットする
     pub fn commit(&self) -> Result<(), Errno> {
-        for (_, fs, _) in &self.mounts {
+        for fs in self.filesystems() {
             fs.commit()?;
         }
         Ok(())
@@ -671,7 +716,7 @@ impl Vfs {
 
     /// マウントしているすべてのファイルシステムを sync する
     pub fn sync(&self) -> Result<(), Errno> {
-        for (_, fs, _) in &self.mounts {
+        for fs in self.filesystems() {
             fs.sync()?;
         }
         Ok(())
@@ -686,8 +731,8 @@ impl Vfs {
     }
 
     /// 絶対パスを、担当するファイルシステムとその中のパスに分ける。
-    fn resolve<'a>(&'a self, path: &'a str) -> Result<(&'a dyn FileSystem, &'a str), Errno> {
-        for (at, fs, _) in &self.mounts {
+    fn resolve<'a>(&self, path: &'a str) -> Result<(Arc<dyn FileSystem>, &'a str), Errno> {
+        for (at, fs, _) in self.mounts.lock().iter() {
             let rest = if at == "/" {
                 Some(path)
             } else {
@@ -696,7 +741,7 @@ impl Vfs {
             };
             if let Some(rest) = rest {
                 let inner = if rest.is_empty() { "/" } else { rest };
-                return Ok((fs.as_ref(), inner));
+                return Ok((fs.clone(), inner));
             }
         }
         Err(Errno::ENOENT)
@@ -731,7 +776,7 @@ impl Vfs {
 
     /// `path` のあるファイルシステム(マウント)を見分ける印
     fn mount_of(&self, path: &str) -> Result<*const (), Errno> {
-        Ok(self.resolve(path)?.0 as *const dyn FileSystem as *const ())
+        Ok(Arc::as_ptr(&self.resolve(path)?.0) as *const ())
     }
 
     /// `resolve_path` の中身。たどり着いた実体も返す(最後の要素がなければ None)。
@@ -876,7 +921,7 @@ impl Vfs {
         let (fs, inner) = self.resolve(next)?;
         let (parent_fs, parent_inner) = self.resolve(cur)?;
         let started = crate::time::now_ns();
-        let found = self.find(fs, inner, parent_fs, parent_inner, cur_file, name);
+        let found = self.find(&*fs, inner, &*parent_fs, parent_inner, cur_file, name);
         let took = crate::time::now_ns().saturating_sub(started);
         record_lookup(
             next,
@@ -951,6 +996,10 @@ impl Vfs {
     pub fn mkdir(&self, path: &str, mode: u32) -> Result<(), Errno> {
         let path = self.resolve_path(path, false)?;
         let (fs, inner) = self.resolve(&path)?;
+        // もうあれば EEXIST(読み出し専用のファイルシステムでも、EROFS より先に答える)
+        if fs.lookup(inner).is_ok() {
+            return Err(Errno::EEXIST);
+        }
         self.forget(&path);
         fs.mkdir(inner, mode)
     }
@@ -993,7 +1042,7 @@ impl Vfs {
         let (old_fs, old_inner) = self.resolve(old)?;
         let (new_fs, new_inner) = self.resolve(new)?;
         let file = old_fs.lookup(old_inner)?;
-        if !core::ptr::addr_eq(old_fs, new_fs) {
+        if !Arc::ptr_eq(&old_fs, &new_fs) {
             return Err(Errno::EXDEV);
         }
         if file.stat().kind == FileKind::Directory {
@@ -1015,7 +1064,7 @@ impl Vfs {
         let (new_fs, new_inner) = self.resolve(new)?;
         old_fs.lookup(old_inner)?;
         // マウントポイントを動かすことも、ファイルシステムをまたぐこともできない
-        if !core::ptr::addr_eq(old_fs, new_fs) || old_inner == "/" || new_inner == "/" {
+        if !Arc::ptr_eq(&old_fs, &new_fs) || old_inner == "/" || new_inner == "/" {
             return Err(Errno::EXDEV);
         }
         if old == new {
@@ -1039,11 +1088,17 @@ impl Vfs {
         let path = &self.resolve_path(path, true)?;
         let (fs, inner) = self.resolve(path)?;
         let mut entries = fs.readdir(inner)?;
-        for (at, _, _) in &self.mounts {
+        let points: Vec<String> = self
+            .mounts
+            .lock()
+            .iter()
+            .map(|(at, _, _)| at.clone())
+            .collect();
+        for at in &points {
             if let Some(name) = at.strip_prefix(path).map(|r| r.trim_start_matches('/'))
                 && !name.is_empty()
                 && !name.contains('/')
-                && at != path
+                && at.as_str() != path
                 && !entries.iter().any(|e| e.name == name)
             {
                 entries.push(DirEntry {
@@ -1137,6 +1192,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mkdir_of_an_existing_name_is_eexist_even_on_a_read_only_filesystem() {
+        // mkdir -p は / から順に作り、EEXIST なら次へ進む。読み出し専用(initramfs)でも、
+        // もうあるものには EROFS より先に EEXIST を答える(Linux と同じ)
+        let vfs = Vfs::new(Arc::new(Changing(crate::sync::SpinLock::new(true))));
+        assert_eq!(vfs.mkdir("/", 0o755), Err(Errno::EEXIST));
+        assert_eq!(vfs.mkdir("/now", 0o755), Err(Errno::EEXIST));
+        assert_eq!(vfs.mkdir("/other", 0o755), Err(Errno::EROFS));
+    }
+
     fn tmp_vfs() -> Vfs {
         let tmp = crate::fs::tmpfs::Tmpfs::new();
         tmp.mkdir("/d", 0o755).unwrap();
@@ -1188,7 +1253,7 @@ mod tests {
     /// /a、/d/x、/d/sub/、/d/rel → x、/d/up → ../a、/d/abs → /x、/d/link_to_d → /d、
     /// /m(別の tmpfs)/f、/proc/exe(マジックリンク)
     fn scoped_vfs() -> Vfs {
-        let mut vfs = tmp_vfs();
+        let vfs = tmp_vfs();
         vfs.mkdir("/d/sub", 0o755).unwrap();
         vfs.symlink("x", "/d/rel").unwrap();
         vfs.symlink("../a", "/d/up").unwrap();
@@ -1201,6 +1266,42 @@ mod tests {
         vfs.mount("/m", Arc::new(other));
         vfs.mount("/proc", Arc::new(MagicFs));
         vfs
+    }
+
+    #[test]
+    fn a_shared_vfs_mounts_and_unmounts_while_running() {
+        // 動いている間は Arc<Vfs> を全プロセスで共有するので、&self でマウントできる
+        let vfs = Arc::new(tmp_vfs());
+        vfs.mkdir("/m", 0o755).unwrap();
+        vfs.create("/m/under", 0o644).unwrap();
+        let other = crate::fs::tmpfs::Tmpfs::new();
+        other.create("/f", 0o644).unwrap();
+        let other: Arc<dyn FileSystem> = Arc::new(other);
+        let root_dev = vfs.device_of("/", true).unwrap();
+        // 下にあったものは隠れ、マウントしたものが見える(dentry キャッシュも古いものを返さない)
+        assert!(vfs.lookup("/m/under").is_ok());
+        vfs.mount("/m", other.clone());
+        assert!(vfs.lookup("/m/f").is_ok());
+        assert_eq!(vfs.lookup("/m/under").err(), Some(Errno::ENOENT));
+        assert_ne!(vfs.device_of("/m/f", true).unwrap(), root_dev);
+        assert!(vfs.is_mount_point("/m"));
+        assert!(!vfs.is_mount_point("/m/f"));
+        // 下にマウントがあるうちは外せない。ルートも外せない
+        vfs.mkdir("/m/inner", 0o755).unwrap();
+        vfs.mount("/m/inner", Arc::new(crate::fs::tmpfs::Tmpfs::new()));
+        assert_eq!(vfs.unmount("/m").err(), Some(Errno::EBUSY));
+        assert_eq!(vfs.unmount("/").err(), Some(Errno::EBUSY));
+        assert_eq!(
+            vfs.unmount("/m/f").err(),
+            Some(Errno::EINVAL),
+            "マウントポイントでない"
+        );
+        assert!(vfs.unmount("/m/inner").is_ok());
+        // 外すと、外したファイルシステムが返り、下のものがまた見える
+        let gone = vfs.unmount("/m").unwrap();
+        assert!(Arc::ptr_eq(&gone, &other));
+        assert!(vfs.lookup("/m/under").is_ok());
+        assert_eq!(vfs.lookup("/m/f").err(), Some(Errno::ENOENT));
     }
 
     fn scoped(vfs: &Vfs, dir: &str, path: &str, rules: Resolve) -> Result<String, Errno> {
@@ -1346,7 +1447,7 @@ mod tests {
     #[test]
     fn filesystems_that_change_by_themselves_are_not_cached() {
         let fs = Arc::new(Changing(crate::sync::SpinLock::new(true)));
-        let mut vfs = tmp_vfs();
+        let vfs = tmp_vfs();
         vfs.mount("/proc", fs.clone());
         assert!(vfs.lookup("/proc/now").is_ok());
         *fs.0.lock() = false; // プロセスが終わった

@@ -312,6 +312,18 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn busybox_mounts_and_unmounts_a_tmpfs() {
+            let script = b"mkdir -p /tmp/m && mount -t tmpfs scratch /tmp/m || exit 3
+                echo hi > /tmp/m/f && test \"$(cat /tmp/m/f)\" = hi || exit 4
+                grep -q '^scratch /tmp/m tmpfs ' /proc/mounts || exit 5
+                umount /tmp/m || exit 6
+                test ! -e /tmp/m/f && ! grep -q /tmp/m /proc/mounts || exit 7
+                grep -q 'nodev.tmpfs' /proc/filesystems";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn date_sets_the_realtime_clock() {
             // date -s は clock_settime を呼ぶ。2001-09-09 01:46:40 UTC(1000000000 秒)に合わせ、
             // 時計がそこから進むことを見て、元の時刻に戻す
