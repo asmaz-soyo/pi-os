@@ -350,7 +350,7 @@ macro_rules! common_tests {
             let script = b"echo syscall sched fault > /proc/pios/trace; ls -l /usr > /dev/null; echo off > /proc/pios/trace
                 cat /proc/pios/trace > /tmp/trace
                 grep -q '^# categories: (off)' /tmp/trace || exit 1
-                grep -q ' syscall execve = 0 ' /tmp/trace || exit 2
+                grep -q ' syscall execve(0x[0-9a-f]*) = 0 ' /tmp/trace || exit 2
                 grep -q ' switch -> ' /tmp/trace || exit 3
                 grep -q ' page_fault 0x' /tmp/trace || exit 4
                 ! grep -q ' irq ' /tmp/trace";

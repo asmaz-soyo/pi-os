@@ -13,12 +13,12 @@ $ cat /proc/pios/trace
 # time_s tid event
 12.008715 10 disk_read lba 72239 x32 (410us)
 ...
-12.565854 10 syscall execve = 0 (557956us)
+12.565854 10 syscall execve(0x40002a10) = 0 (557956us)
 ```
 
 | 種類 | 記録する出来事 | 置いた場所 |
 | --- | --- | --- |
-| `syscall` | システムコール(番号、戻り値、かかった時間) | システムコールの入口 `dispatch`(1 か所) |
+| `syscall` | システムコール(名前、第 1 引数、戻り値、かかった時間。第 1 引数は多くの場合 fd で、p3-06 で足した) | システムコールの入口 `dispatch`(1 か所) |
 | `sched` | タスクの切り替え(次のタスク) | `sched::schedule` |
 | `irq` | 割り込み(番号) | `IrqTable::dispatch` |
 | `fault` | ページフォールト、コピーオンライト(アドレス、時間) | `UserMemory::page_fault` / `write_fault` |

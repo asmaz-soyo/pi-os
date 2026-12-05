@@ -480,7 +480,7 @@ pub fn dispatch(p: &mut Process, nr: u64, a: [u64; 6]) -> Action {
         Action::Return(ret) => ret,
         _ => 0,
     };
-    crate::trace::record_as(p.pid, crate::trace::Kind::Syscall, nr, ret, took);
+    crate::trace::record_syscall(p.pid, nr, a[0], ret, took);
     // 読む人のいないパイプやソケットに書いた:SIGPIPE も送る(send の MSG_NOSIGNAL を除く)
     const MSG_NOSIGNAL: u64 = 0x4000;
     if action == Action::Return(crate::Errno::EPIPE.as_syscall_return()) {

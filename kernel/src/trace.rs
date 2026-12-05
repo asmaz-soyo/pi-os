@@ -30,7 +30,7 @@ const NAMES: [(u32, &str); 5] = [
 /// 出来事の種類。a, b, c の意味は種類ごとに違う
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// システムコール:a = 番号、b = 戻り値、c = かかったナノ秒
+    /// システムコール:a = 番号、b = 戻り値、c = かかったナノ秒、arg = 第 1 引数(多くは fd)
     Syscall,
     /// タスクの切り替え:a = 次のタスク
     Switch,
@@ -69,6 +69,8 @@ pub struct Entry {
     a: u64,
     b: u64,
     c: u64,
+    /// システムコールの第 1 引数
+    arg: u64,
 }
 
 impl Entry {
@@ -82,7 +84,12 @@ impl Entry {
             a,
             b,
             c,
+            arg: 0,
         }
+    }
+
+    pub const fn with_arg(self, arg: u64) -> Self {
+        Self { arg, ..self }
     }
 
     fn write(&self, out: &mut String, name_of: &impl Fn(u64) -> Option<&'static str>) {
@@ -97,8 +104,8 @@ impl Entry {
         let _ = match self.kind {
             Kind::Syscall => {
                 let _ = match name_of(self.a) {
-                    Some(n) => write!(out, "syscall {n}"),
-                    None => write!(out, "syscall {}", self.a),
+                    Some(n) => write!(out, "syscall {n}({:#x})", self.arg),
+                    None => write!(out, "syscall {}({:#x})", self.a, self.arg),
                 };
                 writeln!(out, " = {} ({}us)", self.b as i64, us(self.c))
             }
@@ -222,7 +229,7 @@ pub fn parse_categories(text: &str) -> Result<u32, crate::Errno> {
     Ok(bits)
 }
 
-/// 記録の数(1 つ 48 バイトで 96KB)
+/// 記録の数(1 つ 56 バイトで 112KB)
 const CAPACITY: usize = 2048;
 
 static RING: SpinLock<Ring<CAPACITY>> = SpinLock::new(Ring::new());
@@ -244,10 +251,21 @@ pub fn record(kind: Kind, a: u64, b: u64, c: u64) {
 /// タスク `tid` の出来事として記録する
 pub fn record_as(tid: u32, kind: Kind, a: u64, b: u64, c: u64) {
     if enabled(kind) {
-        let t = crate::time::now_ns();
-        // 割り込みの中からも書くので、割り込みを止めてロックする
-        RING.lock_irqsave().push(Entry::new(t, tid, kind, a, b, c));
+        push(Entry::new(crate::time::now_ns(), tid, kind, a, b, c));
     }
+}
+
+/// システムコール `nr`(第 1 引数 `arg`)が `ret` を返すまでに `ns` かかった
+pub fn record_syscall(tid: u32, nr: u64, arg: u64, ret: u64, ns: u64) {
+    if enabled(Kind::Syscall) {
+        let e = Entry::new(crate::time::now_ns(), tid, Kind::Syscall, nr, ret, ns);
+        push(e.with_arg(arg));
+    }
+}
+
+fn push(e: Entry) {
+    // 割り込みの中からも書くので、割り込みを止めてロックする
+    RING.lock_irqsave().push(e);
 }
 
 /// 前の記録を消して `categories` を記録し始める(0 なら止める。記録は読める)
@@ -322,13 +340,13 @@ mod tests {
     fn each_kind_has_a_readable_line() {
         let mut r = ring();
         r.start(ALL);
-        r.push(Entry::new(0, 3, Kind::Syscall, 56, (-2i64) as u64, 12_000));
+        r.push(Entry::new(0, 3, Kind::Syscall, 56, (-2i64) as u64, 12_000).with_arg(0x17));
         r.push(Entry::new(0, 3, Kind::PageFault, 0x4000_1000, 0, 2_000));
         r.push(Entry::new(0, 3, Kind::CowFault, 0x4000_2000, 0, 3_000));
         r.push(Entry::new(0, 3, Kind::DiskRead, 100, 8, 250_000));
         let text = r.render(|nr| (nr == 56).then_some("openat"));
         assert!(
-            text.contains("0.000000 3 syscall openat = -2 (12us)\n"),
+            text.contains("0.000000 3 syscall openat(0x17) = -2 (12us)\n"),
             "{text}"
         );
         assert!(text.contains("3 page_fault 0x40001000 (2us)\n"), "{text}");
