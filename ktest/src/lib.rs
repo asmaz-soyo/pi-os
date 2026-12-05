@@ -345,6 +345,12 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn all_four_cores_are_online() {
+            // Pi 3B のコアは 4 つ。QEMU の virt にも -smp 4 で 4 つ渡す
+            assert_eq!(kernel::percpu::ONLINE.count(), 4);
+        }
+
+        #[test_case]
         fn proc_trace_records_the_chosen_kinds_of_events() {
             // システムコールと切り替えを記録して子のプログラムを動かし、止めてから読む
             let script = b"echo syscall sched fault > /proc/pios/trace; ls -l /usr > /dev/null; echo off > /proc/pios/trace

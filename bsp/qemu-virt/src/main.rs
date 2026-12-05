@@ -81,6 +81,11 @@ impl boot::Board for Board {
         &INTC
     }
 
+    /// PSCI の CPU_ON(MPIDR の Aff0 がコアの番号)
+    fn start_cpu(cpu: usize, entry: hal::addr::PhysAddr) -> bool {
+        arch_aarch64::cpu::psci_cpu_on(cpu as u64, entry.0, cpu as u64) == 0
+    }
+
     fn init_devices() {
         UART.lock().init(UART_CLOCK_HZ, 115_200);
         INTC.lock().init();

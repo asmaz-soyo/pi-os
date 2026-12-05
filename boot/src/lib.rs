@@ -60,6 +60,10 @@ pub trait Board: 'static {
     fn intc() -> &'static SpinLock<Self::Intc>;
     /// UART と割り込みコントローラの初期化。MMU を有効にしたあとに呼ばれる。
     fn init_devices();
+    /// コア `cpu` を、物理アドレス `entry` から動かし始める。できなければ false
+    fn start_cpu(_cpu: usize, _entry: PhysAddr) -> bool {
+        false
+    }
 }
 
 /// デバイスの物理アドレスを、カーネルから見える仮想アドレスにする(BSP の static の初期化用)。
@@ -71,6 +75,9 @@ pub const fn device_va(pa: usize) -> usize {
 pub fn init<B: Board>() {
     // 1. 例外ベクタ(以降の不具合を例外として捕まえられるように)
     exception::init();
+    // コアの番号の知り方(ここまでの起動はコア 0 が 1 つで行う)
+    kernel::percpu::set_cpu_id(arch_aarch64::cpu::id);
+    kernel::percpu::ONLINE.mark(0);
     // CPU の機能(ID レジスタから)。プログラムに AT_HWCAP で渡す
     kernel::exec::set_hwcaps(arch_aarch64::hwcap::current());
     // 2. 物理メモリとページテーブル(デバイスのアドレスが見えるようになる)
@@ -85,6 +92,8 @@ pub fn init<B: Board>() {
     init_scheduler();
     // 6. タイマ割り込み
     start_timer::<B>();
+    // ほかのコアを起こす(今は起きたことを知らせて眠るだけ)
+    start_secondaries::<B>();
     // 区間タイマ(setitimer、alarm)の期限を見て、SIGALRM を送るスレッド
     kernel::sched::spawn(kernel::itimer::run, 0).expect("start the itimer thread");
     // 7. キャッシュに残った書き込みを、後ろで少しずつディスクへ書くスレッド(ディスクがあるときだけ)
@@ -131,6 +140,7 @@ fn init_memory<B: Board>() {
     }
     let user_table = PageTable::new(&mut mem).expect("frame for user table");
     *user::EMPTY_USER_TABLE.lock() = Some(user_table.root());
+    KERNEL_TABLE.store(kernel_table.root().0, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: 新しいテーブルはカーネルのイメージとスタックを同じ仮想アドレスでマップしている。
     // 下位アドレス(恒等マップ)はもう使っていない
     unsafe {
@@ -298,6 +308,51 @@ fn probe_blk(pa: usize, letter: u8) -> bool {
     let cached = kernel::block::cache::CachedDevice::write_back(alloc::boxed::Box::new(dev), 256);
     kernel::block::register(&name, kernel::block::shared(alloc::boxed::Box::new(cached)));
     true
+}
+
+/// カーネルのページテーブルの物理アドレス(ほかのコアも同じものを使う)
+static KERNEL_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// コア 1〜3 を起こす。コアごとにスタックを用意してから BSP に頼み、起きたと知らせるのを待つ
+fn start_secondaries<B: Board>() {
+    use core::sync::atomic::Ordering;
+    use kernel::percpu::{MAX_CPUS, ONLINE};
+    let entry = arch_aarch64::boot::secondary_entry_phys();
+    for cpu in 1..MAX_CPUS {
+        let Some((bottom, top)) = alloc_kernel_stack() else {
+            break;
+        };
+        arch_aarch64::boot::SECONDARY_STACKS[cpu].store(top, Ordering::SeqCst);
+        if !B::start_cpu(cpu, entry) {
+            free_kernel_stack(bottom);
+            continue;
+        }
+        // 起きるのを 100ms まで待つ(来なければ、そのコアはないものとする)
+        let deadline = kernel::time::now_ns() + 100_000_000;
+        while !ONLINE.is_online(cpu) && kernel::time::now_ns() < deadline {
+            core::hint::spin_loop();
+        }
+    }
+    kernel::println!("smp: {} cpus online", ONLINE.count());
+}
+
+/// コア 1〜3 の Rust の入口(`_secondary_start` から、起動用のページテーブルとスタックで来る)
+#[unsafe(no_mangle)]
+extern "C" fn secondary_main(cpu: usize) -> ! {
+    use core::sync::atomic::Ordering;
+    exception::init();
+    let user_table = user::EMPTY_USER_TABLE.lock().expect("user table is made");
+    // SAFETY: コア 0 が作ったカーネルのテーブルは、カーネルのイメージとこのスタックを
+    // 同じ仮想アドレスでマップしている。下位アドレス(恒等マップ)はもう使わない
+    unsafe {
+        arch_aarch64::cpu::set_kernel_table(PhysAddr(KERNEL_TABLE.load(Ordering::SeqCst)));
+        arch_aarch64::cpu::set_user_table(user_table);
+    }
+    kernel::percpu::ONLINE.mark(cpu);
+    loop {
+        // SAFETY: 割り込みは止めたまま。起こされるまで眠る
+        unsafe { core::arch::asm!("wfe") };
+    }
 }
 
 /// eth0(virtio-net)の割り込みで起こす、poll のスレッド(0 = まだいない)

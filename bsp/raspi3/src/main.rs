@@ -52,6 +52,17 @@ impl boot::Board for Board {
         &INTC
     }
 
+    /// スピンテーブル:ファームウェア(と QEMU の kernel8.img)はコア 1〜3 を、物理アドレス
+    /// 0xd8 + 8 × コアの値が 0 でなくなるまで待たせている。ELF で起動したときは、コアは
+    /// `_start` の中で待つので、そちらにも書く
+    fn start_cpu(cpu: usize, entry: hal::addr::PhysAddr) -> bool {
+        let slot = boot::device_va(0xd8 + 8 * cpu) as *mut u64;
+        // SAFETY: 0〜0x1000 はファームウェアのスピンテーブル。RAM の先頭で、線形マップで見える
+        unsafe { arch_aarch64::boot::write_and_clean(slot, entry.0) };
+        arch_aarch64::boot::release_parked(cpu, entry);
+        true
+    }
+
     fn init_devices() {
         UART.lock().init(UART_CLOCK_HZ, 115_200);
     }

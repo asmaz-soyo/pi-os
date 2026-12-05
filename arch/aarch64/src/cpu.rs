@@ -144,3 +144,29 @@ pub fn irq_restore(enabled: bool) {
         enable_irq();
     }
 }
+
+/// 今のコアの番号(MPIDR_EL1 の Aff0。Cortex-A53 の 4 コアなら 0〜3)
+pub fn id() -> usize {
+    let mpidr: u64;
+    // SAFETY: MPIDR_EL1 を読むだけ
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags)) };
+    (mpidr & 0xff) as usize
+}
+
+/// PSCI の CPU_ON:コア `target`(MPIDR の値)を、物理アドレス `entry` から始めさせる。
+/// QEMU の virt は EL1 で始まり、PSCI をハイパーバイザ呼び出し(hvc)で受ける。0 なら成功
+pub fn psci_cpu_on(target: u64, entry: u64, context: u64) -> i64 {
+    const CPU_ON_64: u64 = 0xC400_0003;
+    let ret: i64;
+    // SAFETY: SMCCC の呼び出し。x0〜x17 は壊れうる
+    unsafe {
+        asm!("hvc #0",
+            inout("x0") CPU_ON_64 => ret,
+            inout("x1") target => _, inout("x2") entry => _, inout("x3") context => _,
+            out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _,
+            out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+            out("x16") _, out("x17") _,
+            options(nostack));
+    }
+    ret
+}
