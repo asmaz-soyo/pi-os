@@ -351,6 +351,17 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn threads_on_different_cores_do_not_break_each_other() {
+            // TLS とミューテックス、それに 4 つのコアから同時に mmap・mprotect・madvise・munmap
+            assert_eq!(boot::run_program("/bin/smpstress", &[b"smpstress"]), Ok(0));
+        }
+
+        #[test_case]
+        fn four_threads_run_at_the_same_time_on_four_cores() {
+            assert_eq!(boot::run_program("/bin/parallel", &[b"parallel"]), Ok(0));
+        }
+
+        #[test_case]
         fn every_core_takes_its_own_timer_interrupts() {
             // タイマはコアごと。どのコアの列にもタイマの割り込みが数えられる
             kernel::time::wait_ticks(3);

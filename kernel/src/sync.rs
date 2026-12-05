@@ -229,6 +229,17 @@ impl<T: ?Sized> SpinLock<T> {
         }
     }
 
+    /// 印(guard)を `mem::forget` したまま持っているロックを外す。タスクの切り替えをまたいで
+    /// 持つロック(スケジューラ)用:切り替える前のタスクが取り、切り替えた先のタスクが外す
+    ///
+    /// # Safety
+    /// このコアが、このロックを印なしで持っていること
+    pub unsafe fn unlock_after_switch(&self) {
+        // SAFETY: 呼び出し元が保証する
+        unsafe { self.inner.force_unlock() };
+        preempt_add(-1);
+    }
+
     /// 割り込みを止めてから取る。割り込みのハンドラも取るロックは、ハンドラの外ではこれで取る
     #[track_caller]
     pub fn lock_irqsave(&self) -> SpinLockIrqGuard<'_, T> {

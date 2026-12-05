@@ -87,6 +87,39 @@ impl UserMemory {
         self.inner.lock().map_zeroed(va, len, flags)
     }
 
+    /// mmap の場所を選ぶ:次に探す場所から、`len` バイト空いた所を探し、次に探す場所をその先
+    /// (隣とくっつかないよう 1 ページ空ける)へ進める。ほかのコアのスレッドが同時に mmap しても
+    /// 同じ場所を渡さないよう、探すのと進めるのを 1 回のロックの中で済ませる
+    pub fn take_free_range(&mut self, len: u64) -> u64 {
+        let mut s = self.inner.lock();
+        let mut start = s.mmap_next;
+        while !s.is_free(VirtAddr(start), VirtAddr(start + len)) {
+            start += PAGE_SIZE;
+        }
+        s.mmap_next = start + len + PAGE_SIZE;
+        start
+    }
+
+    /// mremap で、`tail` から `len` バイトがまだ空いていれば、そこを `flags` の「触ったら用意する
+    /// 範囲」にして true(確かめるのと取るのを 1 回のロックで)。次の mmap は伸ばした所を渡さない
+    pub fn grow_in_place(
+        &mut self,
+        tail: VirtAddr,
+        len: u64,
+        flags: MapFlags,
+    ) -> Result<bool, Errno> {
+        let mut s = self.inner.lock();
+        if !s.is_free(tail, tail + len) {
+            return Ok(false);
+        }
+        s.map_lazy(tail, len, flags)?;
+        let end = (tail + len).0 + PAGE_SIZE;
+        if s.mmap_next < end {
+            s.mmap_next = end;
+        }
+        Ok(true)
+    }
+
     pub fn unmap(&mut self, va: VirtAddr, len: u64) {
         self.inner.lock().unmap(va, len)
     }
@@ -269,7 +302,9 @@ impl Space {
     pub fn page_fault(&mut self, va: VirtAddr, write: bool) -> bool {
         let page = va.align_down();
         if self.pages.contains(&page.0) {
-            return false;
+            // もうある:同じページに触ったほかのコアのスレッドが、先に用意した。
+            // 今のマップでこの触り方が許されるなら、やり直せばよい
+            return self.permits(page, write);
         }
         match self.areas.get(page.0) {
             Some(Some(flags)) if !write || flags.write => self.fault_in(page).is_ok(),
@@ -436,7 +471,18 @@ impl Space {
     /// フレームにして書けるようにし、true(命令をやり直せばよい)。そうでなければ false(本当の誤り)
     pub fn write_fault(&mut self, va: VirtAddr) -> bool {
         let page = va.align_down();
-        self.cow.contains(&page.0) && self.make_private(page).is_ok()
+        if self.cow.contains(&page.0) {
+            return self.make_private(page).is_ok();
+        }
+        // ほかのコアのスレッドが先に写して、もう書ける
+        self.permits(page, true)
+    }
+
+    /// `page` が今マップされていて、`write` の触り方が許されているか
+    fn permits(&mut self, page: VirtAddr, write: bool) -> bool {
+        self.space
+            .translate(page)
+            .is_some_and(|(_, flags)| flags.user && (!write || flags.write))
     }
 
     /// `page` のフレームを、このアドレス空間だけのものにして返す。ほかと共有していれば写す。
@@ -1072,5 +1118,78 @@ pub(crate) mod tests {
         mem.map_lazy(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
         assert!(mem.page_fault(A, true));
         assert!(COUNTERS.get(Event::PageFault).0 > before);
+    }
+
+    #[test]
+    fn a_second_fault_on_a_page_another_core_just_mapped_is_retried() {
+        // 2 つのスレッドが別々のコアで、同じページにほぼ同時に触った。先のフォールトが
+        // ページを用意したあとで、後のフォールトの処理が走る。後の方も「やり直せばよい」(true)
+        let (mut mem, _) = memory();
+        mem.map_lazy(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        assert!(mem.page_fault(A + 8, true));
+        assert!(
+            mem.page_fault(A + 16, false),
+            "読み込みのフォールトが遅れて来た"
+        );
+        assert!(
+            mem.page_fault(A + 16, true),
+            "書き込みのフォールトが遅れて来た"
+        );
+        // 読み出し専用のページへの書き込みは、すでに用意してあっても本当の誤り
+        mem.map_lazy(A + 4 * PAGE_SIZE, PAGE_SIZE, MapFlags::USER_R)
+            .unwrap();
+        assert!(mem.page_fault(A + 4 * PAGE_SIZE, false));
+        assert!(!mem.page_fault(A + 4 * PAGE_SIZE, true));
+    }
+
+    #[test]
+    fn a_second_write_fault_on_a_page_another_core_just_copied_is_retried() {
+        // コピーオンライトのページに、2 つのスレッドがほぼ同時に書いた。先の方が写して
+        // 書けるようにしたあとで、後の方の処理が走る
+        let (mut parent, _) = memory();
+        parent.map_zeroed(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        let _child = parent.fork(Box::new(FakeSpace::default())).unwrap();
+        assert!(parent.write_fault(A));
+        assert!(parent.write_fault(A + 8), "もう書けるので、やり直せばよい");
+    }
+
+    #[test]
+    fn taking_a_free_range_moves_the_next_search_past_it_at_once() {
+        // 2 つのスレッドが同時に mmap しても、同じ場所を渡さない:探すのと、次に探す場所を
+        // 進めるのを、1 回のロックの中で済ませる
+        let (mut mem, _) = memory();
+        mem.set_mmap_next(A.0);
+        // A + 1 ページ目は使っている
+        mem.map_lazy(A + PAGE_SIZE, PAGE_SIZE, MapFlags::USER_RW)
+            .unwrap();
+        let first = mem.take_free_range(PAGE_SIZE);
+        assert_eq!(first, A.0, "A は空いている");
+        // 隣とくっつかないよう 1 ページ空けた先から探す(A + 1 は使っているので、その次)
+        let second = mem.take_free_range(2 * PAGE_SIZE);
+        assert_eq!(second, A.0 + 2 * PAGE_SIZE);
+        assert_eq!(mem.mmap_next(), A.0 + 5 * PAGE_SIZE);
+    }
+
+    #[test]
+    fn growing_in_place_takes_the_range_only_if_it_is_free() {
+        let (mut mem, _) = memory();
+        mem.set_mmap_next(A.0);
+        mem.map_lazy(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        assert_eq!(
+            mem.grow_in_place(A + PAGE_SIZE, PAGE_SIZE, MapFlags::USER_RW),
+            Ok(true)
+        );
+        assert!(mem.page_fault(A + PAGE_SIZE, true), "伸ばした所は触れる");
+        assert!(
+            mem.mmap_next() >= A.0 + 3 * PAGE_SIZE,
+            "次の mmap は伸ばした所を渡さない"
+        );
+        // 使っている所へは伸ばせない
+        mem.map_lazy(A + 4 * PAGE_SIZE, PAGE_SIZE, MapFlags::USER_RW)
+            .unwrap();
+        assert_eq!(
+            mem.grow_in_place(A + 3 * PAGE_SIZE, 2 * PAGE_SIZE, MapFlags::USER_RW),
+            Ok(false)
+        );
     }
 }

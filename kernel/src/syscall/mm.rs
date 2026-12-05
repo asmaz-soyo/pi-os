@@ -80,12 +80,7 @@ pub fn mmap(
         // 場所はカーネルが選ぶ(下から順に。解放した場所はまだ再利用しない)
         // (ヒープと同じく、スレッドどうしで共有する位置)
         // 使っている所(MAP_FIXED や mremap で伸ばした所)は飛ばす
-        let mut start = p.mem.mmap_next();
-        while !p.mem.is_free(VirtAddr(start), VirtAddr(start + len)) {
-            start += PAGE_SIZE;
-        }
-        p.mem.set_mmap_next(start + len + PAGE_SIZE); // 隣とくっつかないよう 1 ページ空ける
-        start
+        p.mem.take_free_range(len)
     };
     let Some(map_flags) = flags_of(prot) else {
         // PROT_NONE:場所だけ取っておく(ガードのページや、あとで mprotect で使う場所)
@@ -189,23 +184,14 @@ pub fn mremap(
     }
     let last = *pages.last().expect("old_size is at least a page");
     let (tail, grow) = (old + old_size, new_size - old_size);
-    if p.mem.is_free(VirtAddr(tail), VirtAddr(tail + grow)) {
-        p.mem.map_lazy(VirtAddr(tail), grow, last)?;
-        // 次の mmap が、伸ばした所を渡さないように
-        if p.mem.mmap_next() < tail + grow + PAGE_SIZE {
-            p.mem.set_mmap_next(tail + grow + PAGE_SIZE);
-        }
+    if p.mem.grow_in_place(VirtAddr(tail), grow, last)? {
         return Ok(old);
     }
     if flags & MREMAP_MAYMOVE == 0 {
         return Err(Errno::ENOMEM);
     }
     // 新しい場所に、同じ権限で取り直して中身を写し、古い場所を外す
-    let mut dest = p.mem.mmap_next();
-    while !p.mem.is_free(VirtAddr(dest), VirtAddr(dest + new_size)) {
-        dest += PAGE_SIZE;
-    }
-    p.mem.set_mmap_next(dest + new_size + PAGE_SIZE);
+    let dest = p.mem.take_free_range(new_size);
     for (i, f) in pages.iter().enumerate() {
         p.mem
             .map_lazy(VirtAddr(dest + i as u64 * PAGE_SIZE), PAGE_SIZE, *f)?;

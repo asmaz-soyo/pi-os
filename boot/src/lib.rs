@@ -253,6 +253,8 @@ fn init_scheduler() {
         alloc_stack: alloc_kernel_stack,
         free_stack: free_kernel_stack,
         before_switch: user::switch_address_space,
+        kick: arch_aarch64::cpu::send_event,
+        idle_wait: idle_wait,
     });
 }
 
@@ -351,12 +353,16 @@ extern "C" fn secondary_main(cpu: usize) -> ! {
     }
     kernel::percpu::ONLINE.mark(cpu);
     (SECONDARY_SETUP.get().expect("set before waking cores"))(cpu);
+    // この文脈がこのコアのアイドルタスクになり、実行待ちの列からタスクを拾い始める
+    kernel::sched::run_idle_on_this_cpu()
+}
+
+/// アイドルタスクが眠る:割り込みを許して、イベント(ほかのコアの sev)か割り込みを待つ。
+/// 列を見てから眠るまでの間に sev が来ても、イベントの印が残っているので wfe はすぐ返る
+fn idle_wait() {
     arch_aarch64::cpu::enable_irq();
-    loop {
-        // 割り込み(このコアのタイマ)が来るまで眠る
-        // SAFETY: 眠るだけ
-        unsafe { core::arch::asm!("wfi") };
-    }
+    // SAFETY: 眠るだけ
+    unsafe { core::arch::asm!("wfe") };
 }
 
 /// 起きたコアでの、ボードに合わせた準備(`start_secondaries` が `B` に合わせて入れる)
@@ -509,10 +515,7 @@ fn timer_tick() {
     // ティックでも目覚ましでも、ユーザーに戻るときに選び直す
     // (ほかに動けるタスク・起きる時刻になったタスクがあれば切り替わる。プリエンプション)
     kernel::time::CLOCK.tick(&mut GenericTimer);
-    // コア 1〜3 はまだタスクを動かさない(ティックを数えるだけ)
-    if kernel::percpu::cpu_id() == 0 {
-        kernel::sched::request_resched();
-    }
+    kernel::sched::request_resched();
 }
 
 fn start_timer<B: Board>() {

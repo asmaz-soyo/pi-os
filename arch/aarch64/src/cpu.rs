@@ -170,3 +170,9 @@ pub fn psci_cpu_on(target: u64, entry: u64, context: u64) -> i64 {
     }
     ret
 }
+
+/// すべてのコアにイベントを送る(`wfe` で眠っているコアが起きる)
+pub fn send_event() {
+    // SAFETY: イベントを送るだけ
+    unsafe { asm!("dsb ish", "sev", options(nostack, preserves_flags)) };
+}

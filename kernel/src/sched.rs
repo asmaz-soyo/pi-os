@@ -4,9 +4,15 @@
 //! [`yield_now`] を呼ぶと、実行待ちの列(ラウンドロビン)から次のタスクを選び、文脈を切り替える。
 //! 文脈の中身と切り替え方は CPU に依存するので、BSP が [`Platform`] として登録する。
 //!
-//! 今は協調的(タスクが自分から譲る)。タイマ割り込みでの切り替え(プリエンプション)は次のステップ。
+//! 実行待ちの列は全部のコアで 1 つ。どのコアも、自分のタスクが眠ったり譲ったりしたときに
+//! 列から次を選ぶ。動けるタスクがなければ、そのコアのアイドルタスクに切り替えて眠る。
+//!
+//! 切り替えは、スケジューラのロックを持ったまま行い、切り替えた先のタスクが外す
+//! (`finish_switch`)。外す前に、ほかのコアが「切り替えている途中のタスク」(文脈をまだ
+//! 保存し終えていない)を選んで動かしてしまうのを防ぐため。
 
 use crate::cputime::CpuClock;
+use crate::percpu::{MAX_CPUS, cpu_id};
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -108,8 +114,12 @@ pub struct Platform {
     /// カーネルスタックを確保する(戻り値は (一番下, 一番上))
     pub alloc_stack: fn() -> Option<(usize, usize)>,
     pub free_stack: fn(bottom: usize),
-    /// 次のタスクに切り替える直前に呼ばれる(ユーザー空間の切り替えなど)
+    /// タスクに切り替わった直後に、そのタスクの上で呼ばれる(ユーザー空間の切り替えなど)
     pub before_switch: fn(next: Tid),
+    /// 眠っているほかのコアを起こす(実行待ちの列に入れたとき)
+    pub kick: fn(),
+    /// アイドルタスクが、起こされるか割り込みが来るまで眠る
+    pub idle_wait: fn(),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,15 +145,30 @@ struct Task {
     woken: bool,
     /// CPU 時間(ユーザーとカーネル)
     cpu: CpuClock,
+    /// まだ一度も動いていないタスクの入口と引数(`task_start` が呼ぶ)
+    start: Option<(fn(usize), usize)>,
 }
 
 struct Scheduler {
     tasks: BTreeMap<Tid, Box<Task>>,
     rq: RunQueue,
-    current: Tid,
+    /// コアごとの、今動いているタスク
+    current: [Tid; MAX_CPUS],
+    /// コアごとのアイドルタスク(列には入れない。動けるタスクがないときだけ動く)
+    idle: [Option<Tid>; MAX_CPUS],
     next_tid: Tid,
     /// 終わったが、まだスタックを返していないタスク
     dead: Vec<Tid>,
+}
+
+/// アイドルタスクの番号(プロセスの番号と重ならないよう、一番上の方を使う)
+pub const fn idle_tid(cpu: usize) -> Tid {
+    Tid::MAX - MAX_CPUS as Tid + cpu as Tid
+}
+
+/// アイドルタスクか
+pub fn is_idle(tid: Tid) -> bool {
+    tid >= idle_tid(0)
 }
 
 static PLATFORM: spin::Once<Platform> = spin::Once::new();
@@ -169,20 +194,126 @@ pub fn init(p: Platform) {
             yielded: false,
             woken: false,
             cpu: CpuClock::new(crate::time::now_ns()),
+            start: None,
         }),
     );
     *SCHED.lock_irqsave() = Some(Scheduler {
         tasks,
         rq: RunQueue::new(),
-        current: 0,
+        current: [0; MAX_CPUS],
+        idle: [None; MAX_CPUS],
         next_tid: 1,
         dead: Vec::new(),
     });
+    // コア 0 のアイドルタスク(ほかのコアは、起きたときの文脈がアイドルタスクになる)
+    let idle = idle_tid(0);
+    let task = new_task(idle_loop, 0, idle, false).expect("stack for the idle task");
+    let mut guard = SCHED.lock_irqsave();
+    let s = guard.as_mut().expect("just set");
+    s.tasks.insert(idle, task);
+    s.idle[0] = Some(idle);
+}
+
+/// このコアの、今の文脈をアイドルタスクにして、スケジューラに加わる(コア 1〜3 が起きたときに)
+pub fn run_idle_on_this_cpu() -> ! {
+    let cpu = cpu_id();
+    let idle = idle_tid(cpu);
+    {
+        let mut guard = SCHED.lock_irqsave();
+        let s = guard.as_mut().expect("scheduler is initialized");
+        s.tasks.insert(
+            idle,
+            Box::new(Task {
+                state: State::Running,
+                ctx: SavedContext::default(),
+                stack: None, // 起動のときにもらったスタック(返さない)
+                priority: 0,
+                wake_at: None,
+                yielded: false,
+                woken: false,
+                cpu: CpuClock::new(crate::time::now_ns()),
+                start: None,
+            }),
+        );
+        s.current[cpu] = idle;
+        s.idle[cpu] = Some(idle);
+    }
+    crate::sync::irq_restore(true);
+    idle_loop(0);
+    unreachable!("the idle loop does not return")
+}
+
+/// 実行待ちの列の長さの写し。アイドルタスクが、ロックを取らずに「拾うものがあるか」を見る
+/// (列が空なのに 3 つのコアが代わる代わるロックを取りに来ると、仕事をしているコアが
+/// ロックを取れなくなる)
+static QUEUED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 列を変えたら、ロックを持ったまま呼ぶ
+fn publish_queue_len(s: &Scheduler) {
+    QUEUED.store(s.rq.len(), core::sync::atomic::Ordering::Release);
+}
+
+/// アイドルタスク:列に拾うものがあれば譲り、なければ起こされるまで眠る。
+/// タイマの割り込み(眠っているタスクの起きる時刻)は、割り込みの戻り道で切り替えを試す
+fn idle_loop(_: usize) {
+    let p = platform();
+    loop {
+        if QUEUED.load(core::sync::atomic::Ordering::Acquire) > 0 {
+            schedule(State::Running, None, Pick::ByPriority);
+        }
+        (p.idle_wait)();
+    }
+}
+
+/// 新しいタスクの最初の文脈:前のタスクが持ったままのスケジューラのロックを外し、
+/// 割り込みを許してから入口を呼ぶ
+fn task_start(tid: usize) {
+    finish_switch();
+    let start = SCHED
+        .lock_irqsave()
+        .as_mut()
+        .and_then(|s| s.tasks.get_mut(&(tid as Tid)))
+        .and_then(|t| t.start.take());
+    crate::sync::irq_restore(true);
+    if let Some((entry, arg)) = start {
+        entry(arg);
+    }
+}
+
+/// 切り替えた先のタスクの上で:前のタスクが持ったままのロックを外し、ユーザー空間を切り替える
+fn finish_switch() {
+    // SAFETY: schedule が、ロックの印を忘れて持ったまま切り替えてきた
+    unsafe { SCHED.unlock_after_switch() };
+    (platform().before_switch)(current());
+}
+
+/// タスクを 1 つ作る(表にはまだ入れない)
+fn new_task(entry: fn(usize), arg: usize, tid: Tid, run: bool) -> Option<Box<Task>> {
+    let p = platform();
+    let (bottom, top) = (p.alloc_stack)()?;
+    let ctx = (p.new_context)(top, task_start, tid as usize, thread_exit);
+    Some(Box::new(Task {
+        // 止めたままのタスクは、起きる時刻のない眠り(wake でだけ起きる)
+        state: if run { State::Ready } else { State::Blocked },
+        ctx,
+        stack: Some(bottom),
+        priority: 0,
+        wake_at: None,
+        yielded: false,
+        woken: false,
+        // 選ばれるまで CPU の上にいない
+        cpu: CpuClock::stopped(),
+        start: Some((entry, arg)),
+    }))
 }
 
 /// 今動いているタスクの番号。
 pub fn current() -> Tid {
-    SCHED.lock_irqsave().as_ref().map_or(0, |s| s.current)
+    // 割り込みを止めて読むので、読んでいる間にほかのコアへ移されることはない
+    SCHED
+        .lock_irqsave()
+        .as_ref()
+        .map_or(0, |s| s.current[cpu_id()])
 }
 
 fn thread_exit() {
@@ -202,37 +333,29 @@ pub fn spawn_paused(entry: fn(usize), arg: usize) -> Option<Tid> {
 }
 
 fn spawn_in(entry: fn(usize), arg: usize, run: bool) -> Option<Tid> {
-    let p = platform();
-    let (bottom, top) = (p.alloc_stack)()?;
-    let ctx = (p.new_context)(top, entry, arg, thread_exit);
     let tid = {
         let mut guard = SCHED.lock_irqsave();
         let s = guard.as_mut()?;
         let tid = s.next_tid;
         s.next_tid += 1;
-        s.tasks.insert(
-            tid,
-            Box::new(Task {
-                // 止めたままのタスクは、起きる時刻のない眠り(wake でだけ起きる)
-                state: if run { State::Ready } else { State::Blocked },
-                ctx,
-                stack: Some(bottom),
-                priority: 0,
-                wake_at: None,
-                yielded: false,
-                woken: false,
-                // 選ばれるまで CPU の上にいない
-                cpu: CpuClock::stopped(),
-            }),
-        );
+        tid
+    };
+    let task = new_task(entry, arg, tid, run)?;
+    {
+        let mut guard = SCHED.lock_irqsave();
+        let s = guard.as_mut()?;
+        s.tasks.insert(tid, task);
         // 割り込みの中の wake が列を伸ばす(ヒープから確保する)ことがないよう、
         // タスクを作るとき(割り込みの外)に、全部のタスクが並べるだけの場所を取っておく
         s.rq.reserve(s.tasks.len());
         if run {
             s.rq.push(tid);
+            publish_queue_len(s);
         }
-        tid
-    };
+    }
+    if run {
+        (platform().kick)();
+    }
     Some(tid)
 }
 
@@ -242,6 +365,7 @@ fn spawn_in(entry: fn(usize), arg: usize, run: bool) -> Option<Tid> {
 fn wake_expired(s: &mut Scheduler) {
     let now = crate::time::now_ns();
     let mut earliest = None::<u64>;
+    let mut woke = false;
     for (&tid, task) in s.tasks.iter_mut() {
         if task.state != State::Blocked {
             continue;
@@ -251,6 +375,7 @@ fn wake_expired(s: &mut Scheduler) {
                 task.state = State::Ready;
                 task.wake_at = None;
                 s.rq.push(tid);
+                woke = true;
             }
             Some(w) => earliest = Some(earliest.map_or(w, |e| e.min(w))),
             None => {}
@@ -258,6 +383,9 @@ fn wake_expired(s: &mut Scheduler) {
     }
     if let Some(w) = earliest {
         crate::time::wake_at(w);
+    }
+    if woke {
+        (platform().kick)();
     }
 }
 
@@ -282,21 +410,27 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
         "switching tasks while holding a lock"
     );
     let p = platform();
-    // 切り替えをまたいで割り込みを止めておく(戻ってきたタスクが元に戻す)
+    // 切り替えをまたいで割り込みを止めておく(戻ってきたタスクが元に戻す)。
+    // 止めている間は、このコアから動かない
     let flags = crate::sync::irq_save();
+    let cpu = cpu_id();
     let switch = loop {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().expect("scheduler is initialized");
-        // 前に終わったタスクのスタックを返す(自分のスタックの上では返せないので、ここで)
+        // 前に終わったタスクのスタックを返す(どのコアでも動いていないものだけ。
+        // 自分のスタックの上では返せないので、ほかのタスクが返す)
         for tid in core::mem::take(&mut s.dead) {
-            if tid != s.current
-                && let Some(task) = s.tasks.remove(&tid)
+            if s.current.contains(&tid) {
+                s.dead.push(tid);
+            } else if let Some(task) = s.tasks.remove(&tid)
                 && let Some(bottom) = task.stack
             {
                 (p.free_stack)(bottom);
             }
         }
-        let cur = s.current;
+        let cur = s.current[cpu];
+        let idle = s.idle[cpu];
+        let cur_is_idle = Some(cur) == idle;
         let runnable = new_state == State::Running;
         let now = crate::time::now_ns();
         // 眠るなら、眠っている間(動けるタスクがなくて待つ間も)を CPU 時間に数えない
@@ -326,14 +460,22 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
         }
         wake_expired(s);
         let tasks = &s.tasks;
-        let next = match pick {
-            Pick::ByPriority => s.rq.next_by(cur, runnable, |t| {
+        // アイドルタスクは列に戻さない(動けるタスクがないときだけ動く)
+        let requeue = runnable && !cur_is_idle;
+        let picked = match pick {
+            Pick::ByPriority => s.rq.next_by(cur, requeue, |t| {
                 tasks
                     .get(&t)
                     .map_or(0, |t| if t.yielded { 0 } else { t.priority })
             }),
-            Pick::Anyone => s.rq.next(cur, runnable),
+            Pick::Anyone => s.rq.next(cur, requeue),
         };
+        // 動けるタスクがなく、今のタスクも眠るなら、このコアのアイドルタスクへ
+        let next = match picked {
+            None if !runnable => idle,
+            other => other,
+        };
+        publish_queue_len(s);
         match next {
             None if runnable => break None,
             // 眠っていた自分がもう起きる時刻になった
@@ -357,11 +499,15 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
                 next_task.yielded = false;
                 next_task.cpu.switch_in(now);
                 let to: *const SavedContext = &next_task.ctx;
-                s.current = next;
-                break Some((from, to, next));
+                s.current[cpu] = next;
+                // 列にまだ残っていれば、眠っているほかのコアに拾ってもらう
+                let more = !s.rq.is_empty();
+                // ロックは持ったまま切り替える(切り替えた先が finish_switch で外す)
+                core::mem::forget(guard);
+                break Some((from, to, more));
             }
             None => {
-                // 動けるタスクがない:眠っているタスクが起きるまで待つ
+                // アイドルタスクがまだない(起動の途中):眠っているタスクが起きるまで待つ
                 assert!(
                     s.tasks.values().any(|t| t.wake_at.is_some()),
                     "no task to run"
@@ -371,10 +517,15 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
             }
         }
     };
-    if let Some((from, to, next)) = switch {
-        (p.before_switch)(next);
-        // SAFETY: タスクは Box に入っているので、ロックを離しても文脈の場所は動かない
+    if let Some((from, to, more)) = switch {
+        if more {
+            (p.kick)();
+        }
+        // SAFETY: タスクは Box に入っているので、文脈の場所は動かない。ロックを持っている
+        // 間は、ほかのコアはこの 2 つのタスクに触らない
         unsafe { (p.switch)(from, to) };
+        // ここに戻るのは、ほかのタスクがこのタスクに切り替えてきたとき
+        finish_switch();
     }
     crate::sync::irq_restore(flags);
 }
@@ -393,7 +544,7 @@ fn with_current_cpu(f: fn(&mut CpuClock, u64)) {
     let now = crate::time::now_ns();
     let mut guard = SCHED.lock_irqsave();
     if let Some(s) = guard.as_mut() {
-        let cur = s.current;
+        let cur = s.current[cpu_id()];
         if let Some(t) = s.tasks.get_mut(&cur) {
             f(&mut t.cpu, now);
         }
@@ -445,11 +596,13 @@ pub fn wake(tid: Tid) {
                 task.state = State::Ready;
                 task.wake_at = None;
                 s.rq.push(tid);
+                publish_queue_len(s);
             }
             State::Dead => {}
             _ => task.woken = true,
         }
     }
+    (platform().kick)();
     request_resched();
 }
 

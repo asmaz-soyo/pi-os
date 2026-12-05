@@ -180,8 +180,8 @@ arch_switch_context:
 
     .global arch_thread_start
 arch_thread_start:
-    // new_thread_context が x19 = entry、x20 = arg、x21 = exit を入れておく
-    msr     daifclr, #2
+    // new_thread_context が x19 = entry、x20 = arg、x21 = exit を入れておく。
+    // 割り込みは止めたまま入る(カーネルの入口が、スケジューラのロックを外してから許す)
     mov     x0, x20
     blr     x19
     blr     x21                     // 戻ってこない

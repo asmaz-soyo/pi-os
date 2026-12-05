@@ -19,7 +19,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "proto-dhcpv4",
     "socket-dhcpv4",
 ] }
-spin = { version = "0.9", default-features = false, features = ["spin_mutex", "once"] }
+spin = { version = "0.9", default-features = false, features = ["spin_mutex", "use_ticket_mutex", "once"] }
 
 [dev-dependencies]
 hal = { path = "../hal", features = ["mock"] }
