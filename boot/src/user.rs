@@ -70,9 +70,18 @@ pub(crate) fn switch_address_space(next: kernel::sched::Tid) {
     let root = USER_TABLES.lock().get(&next).copied();
     let root = root.or(*EMPTY_USER_TABLE.lock());
     if let Some(root) = root {
-        // SAFETY: 下位アドレスはユーザー空間専用で、カーネルは使っていない
-        unsafe { arch_aarch64::cpu::set_user_table(root) };
+        load_user_table(root);
     }
+}
+
+/// このコアの TTBR0 に `root` を入れ、どのコアがどの表を使っているかに記録する
+fn load_user_table(root: PhysAddr) {
+    // 記録と TTBR0 が別のコアのものにならないよう、割り込みを止める(ほかのコアへ移らない)
+    let flags = kernel::sync::irq_save();
+    kernel::percpu::ACTIVE_TABLES.set(kernel::percpu::cpu_id(), root.0);
+    // SAFETY: 下位アドレスはユーザー空間専用で、カーネルは使っていない
+    unsafe { arch_aarch64::cpu::set_user_table(root) };
+    kernel::sync::irq_restore(flags);
 }
 
 /// プロセスがないときに TTBR0 に入れておく空のテーブル(`init_memory` で作る)。
@@ -104,7 +113,16 @@ impl AddressSpace for UserSpace {
 
     fn unmap_page(&mut self, va: VirtAddr) -> Option<PhysAddr> {
         let pa = self.table.unmap_page(&mut tables(), va)?;
-        arch_aarch64::cpu::flush_tlb_page(va);
+        // ほかのコアがこの表を使っていなければ(同じプロセスのスレッドが動いていなければ)、
+        // このコアの TLB だけを消す
+        let flags = kernel::sync::irq_save();
+        let root = self.table.root().0;
+        if kernel::percpu::ACTIVE_TABLES.used_elsewhere(root, kernel::percpu::cpu_id()) {
+            arch_aarch64::cpu::flush_tlb_page(va);
+        } else {
+            arch_aarch64::cpu::flush_tlb_page_local(va);
+        }
+        kernel::sync::irq_restore(flags);
         Some(pa)
     }
 
@@ -117,8 +135,7 @@ impl AddressSpace for UserSpace {
         USER_TABLES
             .lock()
             .insert(kernel::sched::current(), self.table.root());
-        // SAFETY: 下位アドレスはユーザー空間専用で、カーネルは使っていない
-        unsafe { arch_aarch64::cpu::set_user_table(self.table.root()) };
+        load_user_table(self.table.root());
     }
 }
 
@@ -128,8 +145,7 @@ impl Drop for UserSpace {
         let root = self.table.root();
         USER_TABLES.lock().retain(|_, r| *r != root);
         if let Some(empty) = *EMPTY_USER_TABLE.lock() {
-            // SAFETY: 空のテーブルは何もマップしていない
-            unsafe { arch_aarch64::cpu::set_user_table(empty) };
+            load_user_table(empty);
         }
         self.table.free_tables(&mut tables(), |pa| {
             kernel::mm::release_frame(pa).expect("table frame")

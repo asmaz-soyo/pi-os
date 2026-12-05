@@ -258,7 +258,6 @@ fn init_scheduler() {
         alloc_stack: alloc_kernel_stack,
         free_stack: free_kernel_stack,
         before_switch: user::switch_address_space,
-        kick: arch_aarch64::cpu::send_event,
         idle_wait,
         resched_cpu,
     });
@@ -363,12 +362,12 @@ extern "C" fn secondary_main(cpu: usize) -> ! {
     kernel::sched::run_idle_on_this_cpu()
 }
 
-/// アイドルタスクが眠る:割り込みを許して、イベント(ほかのコアの sev)か割り込みを待つ。
-/// 列を見てから眠るまでの間に sev が来ても、イベントの印が残っているので wfe はすぐ返る
+/// アイドルタスクが眠る:割り込み(タイマか、ほかのコアからのコア間割り込み)が来るまで。
+/// 割り込みを止めたまま呼ばれる。wfi は止めてある割り込みでも目を覚ますので、列を見てから
+/// 眠るまでの間に来た割り込みを取りこぼさない(wfe は QEMU では眠らず、回り続ける)
 fn idle_wait() {
-    arch_aarch64::cpu::enable_irq();
     // SAFETY: 眠るだけ
-    unsafe { core::arch::asm!("wfe") };
+    unsafe { core::arch::asm!("wfi") };
 }
 
 /// 起きたコアでの、ボードに合わせた準備(`start_secondaries` が `B` に合わせて入れる)

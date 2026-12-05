@@ -123,9 +123,68 @@ impl Default for Online {
 /// カーネル全体の、起きているコア
 pub static ONLINE: Online = Online::new();
 
+/// コアごとの、今 TTBR0 に入っているユーザーの表(物理アドレス。0 はなし)。
+/// 表を切り替えるたびにそのコアの TLB を全部捨てるので、各コアの TLB にはこの表の分しか
+/// 残らない。ほかのコアがこの表を使っていなければ、マップを外したときに自分のコアの TLB
+/// だけを消せばよい(全部のコアの TLB を消すのは、QEMU ではとても重い)。Linux の mm_cpumask
+pub struct ActiveTables([core::sync::atomic::AtomicU64; MAX_CPUS]);
+
+impl ActiveTables {
+    pub const fn new() -> Self {
+        Self([const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS])
+    }
+
+    /// コア `cpu` が表 `root` を TTBR0 に入れる(入れる前に呼ぶ)
+    pub fn set(&self, cpu: usize, root: u64) {
+        self.0[cpu].store(root, Ordering::SeqCst);
+        // 表を読み始める前に、ほかのコアから見えるように
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// `me` 以外のコアが、表 `root` を使っているか(表を書き換えたあとに呼ぶ)
+    pub fn used_elsewhere(&self, root: u64, me: usize) -> bool {
+        // 表への書き込みが、ほかのコアから見えてから読む
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.0
+            .iter()
+            .enumerate()
+            .any(|(cpu, r)| cpu != me && r.load(Ordering::SeqCst) == root)
+    }
+}
+
+impl Default for ActiveTables {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// カーネル全体の、コアごとのユーザーの表
+pub static ACTIVE_TABLES: ActiveTables = ActiveTables::new();
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_used_only_here_needs_only_a_local_flush() {
+        // 各コアの TLB には、今 TTBR0 に入っている表の分しか残らない(切り替えで全部捨てる)。
+        // ほかのコアがこの表を使っていなければ、ほかのコアの TLB を消さなくてよい
+        let t = ActiveTables::new();
+        t.set(0, 0x1000);
+        t.set(1, 0x2000);
+        assert!(!t.used_elsewhere(0x1000, 0), "コア 1 は別の表");
+        t.set(2, 0x1000);
+        assert!(
+            t.used_elsewhere(0x1000, 0),
+            "コア 2 が同じ表(同じプロセスのスレッド)"
+        );
+        assert!(
+            t.used_elsewhere(0x1000, 2),
+            "コア 2 から見れば、コア 0 が使っている"
+        );
+        t.set(2, 0);
+        assert!(!t.used_elsewhere(0x1000, 0));
+    }
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]

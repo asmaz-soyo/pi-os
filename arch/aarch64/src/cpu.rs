@@ -105,6 +105,15 @@ pub unsafe fn set_user_table(root: hal::addr::PhysAddr) {
     }
 }
 
+/// `va` を含むページの TLB を、このコアだけで無効にする(ほかのコアがこの表を使っていないとき)。
+pub fn flush_tlb_page_local(va: hal::addr::VirtAddr) {
+    // SAFETY: TLB の無効化は副作用としてメモリを壊さない
+    unsafe {
+        asm!("dsb ishst", "tlbi vaae1, {}", "dsb nsh", "isb",
+             in(reg) va.0 >> 12, options(nostack));
+    }
+}
+
 /// `va` を含むページの TLB を(全コアで)無効にする。
 pub fn flush_tlb_page(va: hal::addr::VirtAddr) {
     // SAFETY: TLB の無効化は副作用としてメモリを壊さない
@@ -169,10 +178,4 @@ pub fn psci_cpu_on(target: u64, entry: u64, context: u64) -> i64 {
             options(nostack));
     }
     ret
-}
-
-/// すべてのコアにイベントを送る(`wfe` で眠っているコアが起きる)
-pub fn send_event() {
-    // SAFETY: イベントを送るだけ
-    unsafe { asm!("dsb ish", "sev", options(nostack, preserves_flags)) };
 }
