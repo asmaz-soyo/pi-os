@@ -236,6 +236,40 @@ fn interop(client: u64, server_proto: u64, port: u16) {
     assert_eq!(recv(&mut p, a), b"");
 }
 
+fn reading_without_data_does_not_wait_when_asked_not_to(proto: u64, base: u16) {
+    // npm が 7 分止まった原因:ノンブロッキングの TCP の recvfrom が、データが来るまで眠っていた
+    const MSG_DONTWAIT: u64 = 0x40;
+    const F_SETFL: u64 = 4;
+    let (mut p, _) = process();
+    let s = server(&mut p, base + 20, proto);
+    let c = socket(&mut p, SOCK_STREAM, proto);
+    assert_eq!(connect(&mut p, c, LO, base + 20), 0);
+    let a = call(&mut p, nr::ACCEPT, [s, 0, 0, 0, 0, 0]);
+    let buf = SCRATCH + 0x2000;
+    // ふつうの fd でも、MSG_DONTWAIT なら待たない
+    assert_eq!(
+        call(&mut p, nr::RECVFROM, [c, buf, 1, MSG_DONTWAIT, 0, 0]),
+        err(Errno::EAGAIN)
+    );
+    // O_NONBLOCK にした fd は、read も recvfrom も待たない
+    assert_eq!(
+        call(&mut p, nr::FCNTL, [c, F_SETFL, SOCK_NONBLOCK, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, nr::READ, [c, buf, 16, 0, 0, 0]),
+        err(Errno::EAGAIN)
+    );
+    assert_eq!(
+        call(&mut p, nr::RECVFROM, [c, buf, 16, 0, 0, 0]),
+        err(Errno::EAGAIN)
+    );
+    // データがあれば読める
+    send(&mut p, a, b"hi");
+    assert_eq!(call(&mut p, nr::RECVFROM, [c, buf, 16, 0, 0, 0]), 2);
+    assert_eq!(get(&mut p, buf, 2), b"hi");
+}
+
 /// 同じテストを、両方の実装で 1 つずつの #[test] にする
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
@@ -256,6 +290,7 @@ both!(
     shutdown_write_sends_end_of_file,
     large_writes_arrive_whole,
     an_accepted_connection_outlives_its_listener,
+    reading_without_data_does_not_wait_when_asked_not_to,
 );
 
 #[test]

@@ -936,24 +936,34 @@ impl File for InetSocket {
         }
     }
 
-    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_with(offset, buf, false)
+    }
+
+    /// `nonblock` なら、データがないときに眠らず EAGAIN
+    fn read_with(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
         let (h, read_shut) = self.connection()?;
         if read_shut || buf.is_empty() {
             return Ok(0);
         }
-        wait(false, |net| net.t_recv(h, buf))
+        wait(nonblock, |net| net.t_recv(h, buf))
     }
 
-    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.write_with(offset, buf, false)
+    }
+
+    /// `nonblock` なら、送り出す場所に入った分だけ書いて返す(1 バイトも入らなければ EAGAIN)
+    fn write_with(&self, _offset: u64, buf: &[u8], nonblock: bool) -> Result<usize, Errno> {
         // つながっていない TCP に書くのは EPIPE(Linux と同じ。AF_UNIX は ENOTCONN)
         let (h, _) = self.connection().map_err(|_| Errno::EPIPE)?;
         let mut done = 0;
-        wait(false, |net| match net.t_send(h, &buf[done..]) {
+        wait(nonblock, |net| match net.t_send(h, &buf[done..]) {
             // 自分が shutdown した、相手が切った
             Err(e) => Some(if done > 0 { Ok(done) } else { Err(e) }),
             Ok(n) => {
                 done += n;
-                (done == buf.len()).then_some(Ok(done))
+                (done == buf.len() || (nonblock && done > 0)).then_some(Ok(done))
             }
         })
     }

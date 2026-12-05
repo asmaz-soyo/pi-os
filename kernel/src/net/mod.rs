@@ -61,12 +61,13 @@ pub trait Socket: File {
     /// setsockopt / getsockopt で読み書きする設定
     fn options(&self) -> &Options;
     /// 宛先を付けて送る(sendto)。ストリームは宛先を見ず、write と同じ
-    fn send_to(&self, buf: &[u8], _to: Option<&[u8]>, _nonblock: bool) -> Result<usize, Errno> {
-        self.write(0, buf)
+    /// (`nonblock` も渡す。捨てると、ノンブロッキングの fd で眠ってしまう)
+    fn send_to(&self, buf: &[u8], _to: Option<&[u8]>, nonblock: bool) -> Result<usize, Errno> {
+        self.write_with(0, buf, nonblock)
     }
     /// 受け取って、送り元のアドレスも返す(recvfrom)。ストリームはアドレスを返さない(空)
-    fn recv_from(&self, buf: &mut [u8], _nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
-        Ok((self.read(0, buf)?, Vec::new()))
+    fn recv_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        Ok((self.read_with(0, buf, nonblock)?, Vec::new()))
     }
     /// 名前を付ける(bind)
     fn bind(&self, ns: &mut dyn Namespace, addr: &[u8]) -> Result<(), Errno>;

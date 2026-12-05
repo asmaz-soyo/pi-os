@@ -42,3 +42,4 @@
 | OS 上の uv(venv、init、run、add、PyPI からの pip install、uv が配る Python の install と実行。そのための madvise、/proc/self/exe、eventfd、rlimit、flock、本物の vfork、statx、openat2、O_NONBLOCK、SEQPACKET、コピーオンライトの fork、プロセスグループ、copy_file_range、pidfd、memfd、epoll のエッジトリガ、例外の同期のシグナル、AT_HWCAP、複数セクタの I/O、group commit。ADR-0011、ADR-0012) | 完了 | `p2-uv` |
 | txiki.js(QuickJS + libuv。そのためのデマンドページング、/dev/urandom、clock_getres、CLONE_FS、alarm、/proc/self) | 完了 | `p2-txiki` |
 | Node.js と OS 上の npm(フェーズ2の最終目標。そのための mremap、EL0 のキャッシュ操作、Linux と同じ初めのスタック、/usr/bin/env、capget、sched_getparam、getgroups、getrusage、読みながら消せる getdents64) | 完了 | `p2-node` |
+| 観察と計測(フェーズ3-1):システムコールの表、CPU 時間(user/sys、子の分、`time`)、ページフォールトとディスクの数(`/proc/pios/counters`)、イベントトレース(`/proc/pios/trace`)。`npm install` の14分を分解し、ノンブロッキングの TCP の読み込みを直して16秒に | 完了 | `p3-observe` |
