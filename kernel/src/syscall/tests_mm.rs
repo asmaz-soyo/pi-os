@@ -734,3 +734,14 @@ fn io_uring_is_not_provided() {
         "known, not unimplemented"
     );
 }
+
+#[test]
+fn dispatch_counts_every_syscall() {
+    // 数えるのは dispatch の 1 か所(ほかのテストも同時に数えるので、増えた分だけを見る)
+    let (mut p, _) = process();
+    let before = crate::syscall::stats::STATS.calls(nr::GETPID);
+    for _ in 0..3 {
+        call(&mut p, nr::GETPID, [0; 6]);
+    }
+    assert!(crate::syscall::stats::STATS.calls(nr::GETPID) >= before + 3);
+}

@@ -226,7 +226,7 @@ pub fn tcp_table(
 
 /// 読むと今の値、書くと設定が変わるファイル(Linux の `/proc/sys` と同じ)
 struct SysFile {
-    get: fn() -> &'static str,
+    get: fn() -> String,
     set: fn(&[u8]) -> Result<(), Errno>,
 }
 
@@ -300,7 +300,7 @@ impl FileSystem for Procfs {
                 magic: false,
             })),
             "/sys/net/pios/tcp" => Ok(Arc::new(SysFile {
-                get: crate::net::inet::default_tcp,
+                get: || String::from(crate::net::inet::default_tcp()),
                 set: crate::net::inet::set_default_tcp,
             })),
             "/pios/tcp" => file(tcp_table(&crate::net::inet::own_tcp_table())),
@@ -310,6 +310,17 @@ impl FileSystem for Procfs {
             "/interrupts" => file(interrupts(&crate::irq::IRQS.counts())),
             "/version" => file(String::from("Pi-OS version 0.1.0 (aarch64)\n")),
             "/pios/unimplemented" => file(unimplemented()),
+            "/pios/syscalls" => Ok(Arc::new(SysFile {
+                get: || {
+                    let mut t = crate::syscall::stats::STATS.render();
+                    t.pop(); // SysFile が最後の改行を足す
+                    t
+                },
+                set: |_| {
+                    crate::syscall::stats::STATS.reset();
+                    Ok(())
+                },
+            })),
             "/pios/resolv.conf" => file(resolv_conf(&crate::net::inet::dns_servers())),
             other if other.starts_with("/pios/net/") => {
                 let name = other["/pios/net/".len()..]
@@ -366,6 +377,7 @@ impl FileSystem for Procfs {
                 entry("net", FileKind::Directory),
                 entry("resolv.conf", FileKind::Regular),
                 entry("tcp", FileKind::Regular),
+                entry("syscalls", FileKind::Regular),
                 entry("unimplemented", FileKind::Regular),
             ]),
             "/sys" => Ok(alloc::vec![entry("net", FileKind::Directory)]),
@@ -529,6 +541,22 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "interrupts")
         );
+    }
+
+    #[test]
+    fn syscall_statistics_are_listed_and_reset_by_writing() {
+        let fs = Procfs::new();
+        assert!(
+            fs.readdir("/pios")
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "syscalls")
+        );
+        let text = read_all(&fs, "/pios/syscalls");
+        assert!(text.starts_with("# name calls total_us avg_us\n"), "{text}");
+        // 書くと 0 から数え直す(echo > /proc/pios/syscalls)
+        let f = fs.lookup("/pios/syscalls").unwrap();
+        assert_eq!(f.write(0, b"0\n"), Ok(2));
     }
 
     #[test]

@@ -47,6 +47,7 @@ init: /bin/sh exited with status 0
 | ネットワーク(DHCP、DNS) | `resolve example.com`、`cat /etc/resolv.conf` |
 | 2 つの TCP(smoltcp と自作)を比べる | `tcpbulk 7000 262144 0` と `tcpbulk 7000 262144 253`、`cat /proc/pios/tcp` |
 | 割り込みの回数 | `cat /proc/interrupts` |
+| システムコールごとの回数と時間(`strace -c` のような表) | `echo > /proc/pios/syscalls` で数え直し、動かしてから `cat /proc/pios/syscalls` |
 | 眠っているか(待ち行列) | `cat /proc/<番号>/status` の `State` |
 | スレッド(pthread、Rust) | `threads`、`rthreads` |
 | シグナル | `signals`、`sigwait`、`sleep 30 & kill $!`、`sleep 1 & wait $!` |

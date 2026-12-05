@@ -14,6 +14,7 @@ mod net;
 mod poll;
 mod proc;
 mod signal;
+pub mod stats;
 mod time;
 
 use crate::process::Process;
@@ -461,7 +462,9 @@ pub fn dispatch(p: &mut Process, nr: u64, a: [u64; 6]) -> Action {
         }
         return Action::Return(crate::Errno::ENOSYS.as_syscall_return());
     };
+    let start = crate::time::now_ns();
     let action = (syscall.handler)(p, a);
+    stats::STATS.record(nr, crate::time::now_ns().saturating_sub(start));
     // 読む人のいないパイプやソケットに書いた:SIGPIPE も送る(send の MSG_NOSIGNAL を除く)
     const MSG_NOSIGNAL: u64 = 0x4000;
     if action == Action::Return(crate::Errno::EPIPE.as_syscall_return()) {
