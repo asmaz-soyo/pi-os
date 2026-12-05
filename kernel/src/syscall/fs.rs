@@ -14,7 +14,7 @@ use crate::fs::vfs::{
     self, FileKind, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_TRUNC, O_WRONLY, OpenFile,
     Stat,
 };
-use crate::process::Process;
+use crate::process::{PROCESSES, Process};
 use alloc::sync::Arc;
 use alloc::vec;
 use hal::addr::VirtAddr;
@@ -480,7 +480,85 @@ fn write_from(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64
 /// read(fd, buf, count)
 pub fn read(p: &mut Process, fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     let f = readable(p, fd)?;
+    check_tty_read(p, &f)?;
     read_into(p, &f, buf, count)
+}
+
+/// 制御端末を読むのが背面のジョブなら、グループに SIGTTIN を送って EINTR(ユーザーに戻るときに
+/// 止まり、前面に戻されて続いたら読み直す)。SIGTTIN を無視・ブロックしていれば EIO
+fn check_tty_read(p: &Process, f: &OpenFile) -> Result<(), Errno> {
+    use crate::signal::{Disposition, SIGTTIN, bit};
+    let Some(jobs) = f.file.job_control() else {
+        return Ok(());
+    };
+    let Some((pgrp, sid)) = PROCESSES.job_of(p.tgid) else {
+        return Ok(());
+    };
+    let ttin_off = p.sig_blocked & bit(SIGTTIN) != 0
+        || p.sig_actions.lock().disposition(SIGTTIN) == Disposition::Ignore;
+    let check = jobs.lock().check_read(sid, pgrp, ttin_off);
+    match check {
+        crate::tty::ReadCheck::Allowed => Ok(()),
+        crate::tty::ReadCheck::Eio => Err(Errno::EIO),
+        crate::tty::ReadCheck::StopWithSigttin => {
+            for member in PROCESSES.members_of(pgrp) {
+                let _ = PROCESSES.send_group(member, SIGTTIN);
+            }
+            Err(Errno::EINTR)
+        }
+    }
+}
+
+/// 端末のジョブ制御の ioctl。端末でなければ None
+fn tty_job_ioctl(p: &mut Process, f: &OpenFile, cmd: u64, arg: u64) -> Option<Result<u64, Errno>> {
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCNOTTY: u64 = 0x5422;
+    const TIOCGSID: u64 = 0x5429;
+    let jobs = f.file.job_control()?;
+    let (pgrp, sid) = PROCESSES.job_of(p.tgid).unwrap_or((p.tgid, p.tgid));
+    let put_int = |p: &mut Process, v: u32| {
+        p.mem
+            .copy_to_user(VirtAddr(arg), &(v as i32).to_le_bytes())
+            .map(|_| 0)
+    };
+    Some(match cmd {
+        TIOCSCTTY => jobs.lock().take(sid, pgrp, sid == p.tgid).map(|_| 0),
+        TIOCNOTTY => {
+            let mut j = jobs.lock();
+            if j.session() == Some(sid) {
+                j.release(sid);
+                Ok(0)
+            } else {
+                Err(Errno::ENOTTY)
+            }
+        }
+        TIOCGPGRP => {
+            let fg = jobs.lock().foreground(sid);
+            fg.and_then(|fg| put_int(p, fg))
+        }
+        TIOCGSID => match jobs.lock().session() {
+            Some(s) if s == sid => put_int(p, s),
+            _ => Err(Errno::ENOTTY),
+        },
+        TIOCSPGRP => (|| {
+            let mut raw = [0u8; 4];
+            p.mem.copy_from_user(VirtAddr(arg), &mut raw)?;
+            let want = i32::from_le_bytes(raw);
+            if want < 0 {
+                return Err(Errno::EINVAL);
+            }
+            let want = want as crate::process::Pid;
+            let session = PROCESSES
+                .members_of(want)
+                .first()
+                .and_then(|&m| PROCESSES.job_of(m))
+                .map(|(_, s)| s);
+            jobs.lock().set_foreground(sid, want, session).map(|_| 0)
+        })(),
+        _ => return None,
+    })
 }
 
 /// write(fd, buf, count)
@@ -508,6 +586,7 @@ pub(super) fn iovecs(p: &mut Process, iov: u64, count: u64) -> Result<vec::Vec<(
 /// readv(fd, iov, iovcnt)
 pub fn readv(p: &mut Process, fd: u64, iov: u64, count: u64) -> Result<u64, Errno> {
     let f = readable(p, fd)?;
+    check_tty_read(p, &f)?;
     let mut total = 0;
     for (base, len) in iovecs(p, iov, count)? {
         let n = read_into(p, &f, base, len)?;
@@ -723,6 +802,9 @@ pub fn ioctl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno>
     }
     if !f.file.is_tty() {
         return Err(Errno::ENOTTY);
+    }
+    if let Some(r) = tty_job_ioctl(p, &f, cmd, arg) {
+        return r;
     }
     match cmd {
         TCGETS => {

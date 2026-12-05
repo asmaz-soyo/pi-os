@@ -3,7 +3,7 @@
 use crate::Errno;
 use crate::fs::vfs::{DirEntry, File, FileKind, FileSystem, Stat};
 use crate::sync::SpinLock;
-use crate::tty::{Termios, Tty};
+use crate::tty::{JobControl, Termios, Tty};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -14,6 +14,8 @@ const INPUT_CHECK_NS: u64 = 10_000_000;
 
 /// 端末の入力を待つタスクの待ち行列(UART の受信割り込みで起こす)
 pub static TTY_WQ: crate::wait::WaitQueue = crate::wait::WaitQueue::new();
+/// 行規律に読めるものが入った(入力のスレッドが入れたとき、読み手を起こす)
+static TTY_READ_WQ: crate::wait::WaitQueue = crate::wait::WaitQueue::new();
 
 /// UART の受信割り込みを戻す関数(BSP が登録する。登録がなければ 10ms ごとに確かめる)
 static INPUT_IRQ: spin::Once<fn()> = spin::Once::new();
@@ -33,6 +35,7 @@ pub fn input_arrived() {
 pub struct ConsoleFile {
     dev: SpinLock<Box<dyn Console + Send>>,
     tty: SpinLock<Tty>,
+    jobs: SpinLock<JobControl>,
 }
 
 impl ConsoleFile {
@@ -40,20 +43,73 @@ impl ConsoleFile {
         Self {
             dev: SpinLock::new(dev),
             tty: SpinLock::new(Tty::new()),
+            jobs: SpinLock::new(JobControl::default()),
         }
     }
 
-    /// UART に届いているバイトを行規律に渡す(エコーは UART に書く)。
-    fn poll_input(&self) {
-        let mut dev = self.dev.lock();
-        let mut tty = self.tty.lock();
-        let mut echo = Vec::new();
-        while let Some(byte) = dev.read_byte() {
-            tty.input(byte, &mut |out| echo.extend_from_slice(out));
+    /// UART に届いているバイトを行規律に渡す(エコーは UART に書く)。割り込みの文字
+    /// (^C など)は、前面のグループにシグナルを送る
+    pub fn poll_input(&self) {
+        let mut signals = Vec::new();
+        let mut got = false;
+        {
+            let mut dev = self.dev.lock();
+            let mut tty = self.tty.lock();
+            let mut echo = Vec::new();
+            while let Some(byte) = dev.read_byte() {
+                got = true;
+                if let Some(sig) = tty.input(byte, &mut |out| echo.extend_from_slice(out)) {
+                    signals.push(sig);
+                }
+            }
+            if !echo.is_empty() {
+                dev.write_bytes(&echo);
+            }
         }
-        if !echo.is_empty() {
-            dev.write_bytes(&echo);
+        if got {
+            TTY_READ_WQ.wake_all();
+            crate::wait::POLL_WQ.wake_all();
         }
+        if signals.is_empty() {
+            return;
+        }
+        let jobs = *self.jobs.lock();
+        let Some(fg) = jobs.session().and_then(|s| jobs.foreground(s).ok()) else {
+            return;
+        };
+        for sig in signals {
+            for member in crate::process::PROCESSES.members_of(fg) {
+                let _ = crate::process::PROCESSES.send_group(member, sig);
+            }
+        }
+    }
+}
+
+/// 入力を処理するスレッドが見る端末
+static INPUT_CONSOLE: spin::Once<Arc<ConsoleFile>> = spin::Once::new();
+
+/// 端末の入力を、読む人がいなくても処理するスレッドを動かす。^C で前面のジョブを止めるには、
+/// ジョブが端末を読んでいなくても(sleep など)入力を見る必要がある
+pub fn start_input_thread(console: Arc<ConsoleFile>) {
+    INPUT_CONSOLE.call_once(|| console);
+    crate::sched::spawn(input_thread, 0).expect("start the tty input thread");
+}
+
+fn input_thread(_: usize) {
+    let console = INPUT_CONSOLE.get().expect("set before the thread starts");
+    let queues = [&TTY_WQ];
+    loop {
+        // 先に登録してから UART を空にし、受信割り込みを戻して眠る(取りこぼさないように)
+        let reg = crate::wait::register(&queues);
+        console.poll_input();
+        let deadline = match INPUT_IRQ.get() {
+            Some(rearm) => {
+                rearm();
+                None
+            }
+            None => Some(crate::time::now_ns() + INPUT_CHECK_NS),
+        };
+        reg.sleep(deadline);
     }
 }
 
@@ -78,7 +134,7 @@ impl File for ConsoleFile {
         if let Some(rearm) = INPUT_IRQ.get() {
             // 受信割り込みで起こしてもらう。登録してから UART を空にし、それでも読めるものが
             // なければ割り込みを戻して眠る(戻したときにデータが残っていれば、すぐ割り込みが来る)
-            let n = crate::wait::wait_event_intr(&[&TTY_WQ], || {
+            let n = crate::wait::wait_event_intr(&[&TTY_WQ, &TTY_READ_WQ], || {
                 self.poll_input();
                 let n = self.tty.lock().read(buf);
                 if n.is_none() {
@@ -131,6 +187,10 @@ impl File for ConsoleFile {
     fn set_termios(&self, t: Termios) -> Result<(), Errno> {
         self.tty.lock().set_termios(t);
         Ok(())
+    }
+
+    fn job_control(&self) -> Option<&SpinLock<JobControl>> {
+        Some(&self.jobs)
     }
 }
 

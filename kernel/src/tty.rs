@@ -6,6 +6,8 @@
 //!
 //! 設定(termios)は Linux と同じ値と並びで、`ioctl(TCGETS / TCSETS)` で読み書きする。
 
+use crate::Errno;
+use crate::process::Pid;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -31,6 +33,7 @@ pub const VKILL: usize = 3;
 pub const VEOF: usize = 4;
 pub const VTIME: usize = 5;
 pub const VMIN: usize = 6;
+pub const VSUSP: usize = 10;
 
 pub const NCCS: usize = 19;
 /// カーネルの `struct termios`(ioctl の TCGETS / TCSETS が使う並び)の大きさ
@@ -56,6 +59,7 @@ impl Default for Termios {
         cc[VEOF] = 0x04; // ^D
         cc[VTIME] = 0;
         cc[VMIN] = 1;
+        cc[VSUSP] = 0x1a; // ^Z
         Self {
             iflag: ICRNL,
             oflag: OPOST | ONLCR,
@@ -129,7 +133,9 @@ impl Tty {
     }
 
     /// 端末から1バイト届いた。エコーする内容は `echo` に渡す。
-    pub fn input(&mut self, byte: u8, echo: &mut dyn FnMut(&[u8])) {
+    /// 割り込みの文字(ISIG:^C、^\、^Z)なら、前面のジョブに送るシグナルを返す
+    #[must_use]
+    pub fn input(&mut self, byte: u8, echo: &mut dyn FnMut(&[u8])) -> Option<u32> {
         let t = self.termios;
         let byte = if byte == b'\r' && t.iflag & ICRNL != 0 {
             b'\n'
@@ -137,12 +143,28 @@ impl Tty {
             byte
         };
         let echoing = t.lflag & ECHO != 0;
+        if t.lflag & ISIG != 0 {
+            use crate::signal::{SIGINT, SIGQUIT, SIGTSTP};
+            let sig = [(VINTR, SIGINT), (VQUIT, SIGQUIT), (VSUSP, SIGTSTP)]
+                .into_iter()
+                .find(|&(i, _)| t.cc[i] != 0 && byte == t.cc[i])
+                .map(|(_, s)| s);
+            if let Some(sig) = sig {
+                // 読まれていない入力は捨てる(Linux の既定。NOFLSH がないとき)
+                self.line.clear();
+                self.ready.clear();
+                if echoing {
+                    echo(&[b'^', byte + b'@', b'\n']);
+                }
+                return Some(sig);
+            }
+        }
         if t.lflag & ICANON == 0 {
             self.ready.push_back(byte);
             if echoing {
                 echo(&[byte]);
             }
-            return;
+            return None;
         }
         if byte == t.cc[VERASE] || byte == 0x08 {
             if self.line.pop().is_some() && echoing {
@@ -165,6 +187,7 @@ impl Tty {
                 echo(&[byte]);
             }
         }
+        None
     }
 
     /// 読めるものがあるか(select / poll 用)。
@@ -198,6 +221,85 @@ impl Tty {
     }
 }
 
+/// 端末のジョブ制御:どのセッションの制御端末か、前面のプロセスグループはどれか
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JobControl {
+    session: Option<Pid>,
+    foreground: Option<Pid>,
+}
+
+/// 端末を読んでよいか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadCheck {
+    Allowed,
+    /// 背面のジョブ:グループに SIGTTIN を送って止める
+    StopWithSigttin,
+    /// 背面のジョブだが、SIGTTIN を無視・ブロックしている:EIO
+    Eio,
+}
+
+impl JobControl {
+    /// セッション `sid` の長(`leader`)が、この端末を制御端末にする(TIOCSCTTY)。
+    /// 前面はそのプロセスのグループ `pgrp`。ほかのセッションが使っていれば EPERM
+    pub fn take(&mut self, sid: Pid, pgrp: Pid, leader: bool) -> Result<(), Errno> {
+        if !leader || self.session.is_some_and(|s| s != sid) {
+            return Err(Errno::EPERM);
+        }
+        self.session = Some(sid);
+        self.foreground = Some(pgrp);
+        Ok(())
+    }
+
+    /// セッション `sid` が手放す(TIOCNOTTY、セッションの長が終わったとき)
+    pub fn release(&mut self, sid: Pid) {
+        if self.session == Some(sid) {
+            *self = Self::default();
+        }
+    }
+
+    pub fn session(&self) -> Option<Pid> {
+        self.session
+    }
+
+    /// 前面のグループ(TIOCGPGRP)。セッション `sid` の制御端末でなければ ENOTTY
+    pub fn foreground(&self, sid: Pid) -> Result<Pid, Errno> {
+        match (self.session, self.foreground) {
+            (Some(s), Some(fg)) if s == sid => Ok(fg),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    /// 前面のグループを変える(TIOCSPGRP)。`pgrp_session` はグループ `pgrp` のセッション
+    /// (グループがなければ None)。同じセッションのグループだけ
+    pub fn set_foreground(
+        &mut self,
+        sid: Pid,
+        pgrp: Pid,
+        pgrp_session: Option<Pid>,
+    ) -> Result<(), Errno> {
+        if self.session != Some(sid) {
+            return Err(Errno::ENOTTY);
+        }
+        if pgrp_session != Some(sid) {
+            return Err(Errno::EPERM);
+        }
+        self.foreground = Some(pgrp);
+        Ok(())
+    }
+
+    /// セッション `sid`、グループ `pgrp` のプロセスが読もうとした。`ttin_off` は SIGTTIN を
+    /// 無視かブロックしているか
+    pub fn check_read(&self, sid: Pid, pgrp: Pid, ttin_off: bool) -> ReadCheck {
+        if self.session != Some(sid) || self.foreground == Some(pgrp) {
+            ReadCheck::Allowed
+        } else if ttin_off {
+            ReadCheck::Eio
+        } else {
+            ReadCheck::StopWithSigttin
+        }
+    }
+}
+
 impl Default for Tty {
     fn default() -> Self {
         Self::new()
@@ -209,11 +311,13 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
+    use crate::Errno;
+
     /// 入力を1バイトずつ渡し、エコーされた内容を返す
     fn type_in(tty: &mut Tty, bytes: &[u8]) -> Vec<u8> {
         let mut echo = Vec::new();
         for &b in bytes {
-            tty.input(b, &mut |out| echo.extend_from_slice(out));
+            let _ = tty.input(b, &mut |out| echo.extend_from_slice(out));
         }
         echo
     }
@@ -285,5 +389,84 @@ mod tests {
         assert_ne!(t.lflag & ICANON, 0);
         assert_eq!(t.cc[VMIN], 1);
         assert_eq!(t.cc[VERASE], 0x7f);
+    }
+
+    #[test]
+    fn interrupt_characters_become_signals_and_drop_the_line() {
+        // ISIG:^C は SIGINT、^\ は SIGQUIT、^Z は SIGTSTP。編集中の行は捨てる。^C などをエコーする
+        let mut tty = Tty::new();
+        type_in(&mut tty, b"half");
+        let mut echo = Vec::new();
+        let sig = tty.input(0x03, &mut |out| echo.extend_from_slice(out));
+        assert_eq!(sig, Some(crate::signal::SIGINT));
+        assert_eq!(echo, b"^C\n");
+        type_in(&mut tty, b"x\r");
+        assert_eq!(read(&mut tty).unwrap(), b"x\n", "前の行は捨てた");
+        assert_eq!(tty.input(0x1c, &mut |_| {}), Some(crate::signal::SIGQUIT));
+        assert_eq!(tty.input(0x1a, &mut |_| {}), Some(crate::signal::SIGTSTP));
+        // raw モードでも ISIG があれば効く。ISIG を外すと、ただのバイト
+        let mut t = tty.termios();
+        t.lflag &= !(ICANON | ECHO);
+        tty.set_termios(t);
+        assert_eq!(tty.input(0x03, &mut |_| {}), Some(crate::signal::SIGINT));
+        t.lflag &= !ISIG;
+        tty.set_termios(t);
+        assert_eq!(tty.input(0x03, &mut |_| {}), None);
+        assert_eq!(read(&mut tty).unwrap(), b"\x03");
+    }
+
+    #[test]
+    fn a_session_leader_takes_the_terminal_and_chooses_the_foreground() {
+        let mut j = JobControl::default();
+        assert_eq!(
+            j.foreground(10),
+            Err(Errno::ENOTTY),
+            "まだ誰の制御端末でもない"
+        );
+        assert_eq!(
+            j.take(10, 12, false),
+            Err(Errno::EPERM),
+            "セッションの長だけ"
+        );
+        j.take(10, 10, true).unwrap();
+        assert_eq!(j.foreground(10), Ok(10));
+        assert_eq!(
+            j.foreground(20),
+            Err(Errno::ENOTTY),
+            "ほかのセッションからは見えない"
+        );
+        // 同じセッションのグループだけを前面にできる
+        j.set_foreground(10, 11, Some(10)).unwrap();
+        assert_eq!(j.foreground(10), Ok(11));
+        assert_eq!(j.set_foreground(10, 21, Some(20)), Err(Errno::EPERM));
+        assert_eq!(j.set_foreground(20, 21, Some(20)), Err(Errno::ENOTTY));
+        // ほかのセッションの長は、使われている端末を取れない
+        assert_eq!(j.take(20, 20, true), Err(Errno::EPERM));
+        j.release(10);
+        j.take(20, 20, true).unwrap();
+        assert_eq!(j.foreground(20), Ok(20));
+    }
+
+    #[test]
+    fn a_background_job_that_reads_the_terminal_gets_sigttin() {
+        let mut j = JobControl::default();
+        j.take(10, 10, true).unwrap();
+        j.set_foreground(10, 11, Some(10)).unwrap();
+        assert_eq!(j.check_read(10, 11, false), ReadCheck::Allowed, "前面");
+        assert_eq!(
+            j.check_read(10, 12, false),
+            ReadCheck::StopWithSigttin,
+            "背面"
+        );
+        assert_eq!(
+            j.check_read(10, 12, true),
+            ReadCheck::Eio,
+            "SIGTTIN を無視・ブロックしている"
+        );
+        assert_eq!(
+            j.check_read(20, 21, false),
+            ReadCheck::Allowed,
+            "制御端末でなければ確かめない"
+        );
     }
 }

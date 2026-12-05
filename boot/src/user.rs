@@ -585,8 +585,19 @@ pub fn spawn_user(
     process.pid = pid;
     process.tgid = pid;
     PROCESSES.insert(pid, process);
+    // 新しいセッションの長として、端末を制御端末にする(getty や login が setsid と
+    // TIOCSCTTY でするのと同じ。前の持ち主から取り上げる)
+    if let Some(jobs) = console_of().job_control() {
+        let mut jobs = jobs.lock();
+        *jobs = kernel::tty::JobControl::default();
+        let _ = jobs.take(pid, pid, true);
+    }
     kernel::sched::wake(pid);
     Ok(pid)
+}
+
+fn console_of() -> Arc<dyn File> {
+    vfs().1
 }
 
 /// プロセスが終わるのを待ち、終了ステータス(シグナルなら 128 + 番号)を返す。
@@ -616,6 +627,8 @@ fn vfs() -> (Arc<Vfs>, Arc<dyn File>) {
     static VFS: spin::Once<(Arc<Vfs>, Arc<ConsoleFile>)> = spin::Once::new();
     let (vfs, console) = VFS.call_once(|| {
         let console = Arc::new(ConsoleFile::new(Box::new(kernel::console::Global)));
+        // 読む人がいなくても入力を見る(^C で、端末を読んでいない前面のジョブも止められるように)
+        kernel::fs::devfs::start_input_thread(console.clone());
         let mut mounts = disk_filesystems();
         let root_at = mounts
             .iter()

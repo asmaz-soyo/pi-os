@@ -1,7 +1,8 @@
 //! 端末(stdin)、termios、select / poll のテスト。
 
-use super::tests::{SCRATCH, call, get, open, process, put};
+use super::tests::{SCRATCH, call, err, get, open, process, put};
 use super::*;
+use crate::Errno;
 use crate::tty::{ECHO, ICANON, TERMIOS_SIZE, Termios};
 
 const TCGETS: u64 = 0x5401;
@@ -116,4 +117,67 @@ fn ppoll_sets_revents() {
         2
     );
     assert_eq!(get(&mut p, fds + 6, 2), [1, 0]);
+}
+
+const TIOCSCTTY: u64 = 0x540E;
+const TIOCGPGRP: u64 = 0x540F;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCNOTTY: u64 = 0x5422;
+const TIOCGSID: u64 = 0x5429;
+
+fn int_at(p: &mut Process, va: u64) -> i32 {
+    i32::from_le_bytes(get(p, va, 4).try_into().unwrap())
+}
+
+#[test]
+fn a_session_leader_controls_the_terminal_and_picks_the_foreground_group() {
+    use crate::process::PROCESSES;
+    use crate::signal::{SIGTTIN, bit};
+    // 7100:セッションとグループの長。7101:同じセッションの子
+    let (mut p, _) = process();
+    PROCESSES.insert(7100, process().0);
+    p.pid = 7100;
+    p.tgid = 7100;
+    let (mut child, _) = process();
+    child.ppid = 7100;
+    PROCESSES.insert(7101, child);
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [0, TIOCGPGRP, SCRATCH, 0, 0, 0]),
+        err(Errno::ENOTTY)
+    );
+    assert_eq!(call(&mut p, nr::IOCTL, [0, TIOCSCTTY, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut p, nr::IOCTL, [0, TIOCGPGRP, SCRATCH, 0, 0, 0]), 0);
+    assert_eq!(int_at(&mut p, SCRATCH), 7100);
+    assert_eq!(call(&mut p, nr::IOCTL, [0, TIOCGSID, SCRATCH, 0, 0, 0]), 0);
+    assert_eq!(int_at(&mut p, SCRATCH), 7100);
+    // 子を自分のグループにして、前面にする(シェルがコマンドを動かすとき)
+    PROCESSES.setpgid(7100, 7101, 7101).unwrap();
+    put(&mut p, SCRATCH, &7101i32.to_le_bytes());
+    assert_eq!(call(&mut p, nr::IOCTL, [0, TIOCSPGRP, SCRATCH, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [0, TIOCGPGRP, SCRATCH + 8, 0, 0, 0]),
+        0
+    );
+    assert_eq!(int_at(&mut p, SCRATCH + 8), 7101);
+    // ないグループは前面にできない
+    put(&mut p, SCRATCH, &7199i32.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [0, TIOCSPGRP, SCRATCH, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+    // 背面になった 7100 が読むと、自分のグループに SIGTTIN が来て EINTR(戻るときに止まる)
+    assert_eq!(
+        call(&mut p, nr::READ, [0, SCRATCH, 10, 0, 0, 0]),
+        err(Errno::EINTR)
+    );
+    assert_ne!(PROCESSES.pending(7100) & bit(SIGTTIN), 0);
+    // 手放すと、もう制御端末ではない
+    assert_eq!(call(&mut p, nr::IOCTL, [0, TIOCNOTTY, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [0, TIOCGPGRP, SCRATCH, 0, 0, 0]),
+        err(Errno::ENOTTY)
+    );
+    for pid in [7101, 7100] {
+        PROCESSES.exit(pid, crate::process::ExitStatus::Code(0));
+    }
 }

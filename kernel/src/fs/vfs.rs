@@ -159,6 +159,11 @@ pub trait File: Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// 端末のジョブ制御(制御端末のセッションと前面のグループ)。端末だけ
+    fn job_control(&self) -> Option<&crate::sync::SpinLock<crate::tty::JobControl>> {
+        None
+    }
+
     /// 共有のマップ(MAP_SHARED)で、マップした全員が同じフレームを見られる中身。
     /// 中身をフレームに置くファイル(tmpfs、memfd)だけ。ないファイルは、マップしたときの
     /// 写しになる(書いてもファイルに戻らない。ページキャッシュができるまでの制限)
