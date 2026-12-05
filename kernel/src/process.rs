@@ -300,6 +300,8 @@ struct ThreadInfo {
     tgid: Pid,
     /// 実行しているプログラムのファイル(空ならなし)
     exe: String,
+    /// 実と保存のユーザー ID(シグナルを送ってよいかの確認に使う)
+    ids: crate::cred::Ids,
 }
 
 /// プロセス(スレッドのグループ)ごとの、プロセスグループとセッション
@@ -406,6 +408,7 @@ impl ProcessTable {
                 name: p.name.clone(),
                 tgid: p.tgid,
                 exe: p.exe.clone(),
+                ids: p.cred.ids(),
             },
         );
         self.masks.lock().insert(pid, p.sig_blocked);
@@ -420,8 +423,21 @@ impl ProcessTable {
                 name: String::from(name),
                 tgid: pid,
                 exe: String::new(),
+                ids: Default::default(),
             },
         );
+    }
+
+    /// スレッドのユーザー ID が変わった(setuid などと execve のとき)
+    pub fn set_ids(&self, pid: Pid, ids: crate::cred::Ids) {
+        if let Some(info) = self.info.lock().get_mut(&pid) {
+            info.ids = ids;
+        }
+    }
+
+    /// スレッド `tid` のユーザー ID
+    pub fn ids_of(&self, tid: Pid) -> Option<crate::cred::Ids> {
+        self.info.lock().get(&tid).map(|i| i.ids)
     }
 
     /// 実行しているプログラムのファイルを変える(execve のとき)

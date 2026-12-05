@@ -1,6 +1,6 @@
 // ユーザーを変える(ADR-0005)。root として動かす:
 //   1. login と同じ順番(setgroups → setgid → setuid)で uid 1000 に下がると、root だけが
-//      読めるファイルは開けず、root に戻ることもできない
+//      読めるファイルは開けず、root に戻ることも、root のプロセスにシグナルを送ることもできない
 //   2. setuid ビット(04755)を立てた root のファイルを uid 1000 が実行すると、実効 ID が 0 になり、
 //      AT_SECURE が 1。保存 ID のおかげで、実効 ID を 1000 と 0 の間で行き来できる
 // 引数 "child" のときは、2 の setuid のプログラムとして動く
@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/auxv.h>
@@ -66,6 +67,9 @@ int main(int argc, char **argv) {
                getgroups(0, NULL));
         CHECK(open("/tmp/secret", O_RDONLY) < 0 && errno == EACCES);
         CHECK(setuid(0) < 0 && errno == EPERM);
+        // root のプロセス(親)にはシグナルを送れない。自分には送れる
+        CHECK(kill(getppid(), 0) < 0 && errno == EPERM);
+        CHECK(kill(getpid(), 0) == 0);
         execl("/tmp/setuid-root", "setuid-root", "child", (char *)NULL);
         printf("exec failed: %d\n", errno);
         _exit(1);

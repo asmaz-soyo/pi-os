@@ -176,3 +176,57 @@ fn a_process_signal_goes_to_a_thread_that_does_not_block_it() {
         PROCESSES.exit(pid, crate::process::ExitStatus::Code(0));
     }
 }
+
+#[test]
+fn a_user_cannot_signal_another_users_process() {
+    let (mut root, _) = process();
+    root.pid = 9400;
+    root.tgid = 9400;
+    PROCESSES.insert(9400, root);
+    let (mut other, _) = process();
+    other.pid = 9401;
+    other.tgid = 9401;
+    other.cred = crate::cred::Credentials::user(2000, 2000);
+    PROCESSES.insert(9401, other);
+
+    let (mut me, _) = process();
+    me.pid = 9402;
+    me.tgid = 9402;
+    me.cred = crate::cred::Credentials::user(1000, 100);
+    assert_eq!(
+        call(&mut me, nr::KILL, [9400, SIGTERM as u64, 0, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+    assert_eq!(
+        call(&mut me, nr::KILL, [9401, 0, 0, 0, 0, 0]),
+        err(Errno::EPERM),
+        "0 でも確かめる"
+    );
+    assert_eq!(
+        call(&mut me, nr::TGKILL, [9401, 9401, SIGTERM as u64, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+    assert_eq!(PROCESSES.pending(9400) | PROCESSES.pending(9401), 0);
+    // 相手が uid を 1000 に変えたら送れる(表の ID も変わる)
+    PROCESSES.set_ids(
+        9401,
+        crate::cred::Ids {
+            uid: 1000,
+            suid: 1000,
+        },
+    );
+    assert_eq!(
+        call(&mut me, nr::KILL, [9401, SIGTERM as u64, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(PROCESSES.pending(9401), bit(SIGTERM));
+    // root は誰にでも
+    let (mut boss, _) = process();
+    assert_eq!(
+        call(&mut boss, nr::KILL, [9401, SIGUSR1 as u64, 0, 0, 0, 0]),
+        0
+    );
+    for pid in [9400, 9401] {
+        PROCESSES.exit(pid, crate::process::ExitStatus::Code(0));
+    }
+}

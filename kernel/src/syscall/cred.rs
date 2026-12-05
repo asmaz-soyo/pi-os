@@ -12,8 +12,10 @@ fn id(a: u64) -> Option<u32> {
     (a as u32 != u32::MAX).then_some(a as u32)
 }
 
-fn changed(_p: &Process, r: Result<(), Errno>) -> Result<u64, Errno> {
+/// 変えたあと、シグナルの権限の確認に使う ID をプロセスの表に知らせる
+fn changed(p: &Process, r: Result<(), Errno>) -> Result<u64, Errno> {
     r?;
+    crate::process::PROCESSES.set_ids(p.pid, p.cred.ids());
     Ok(0)
 }
 

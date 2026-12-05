@@ -33,3 +33,4 @@ Linux と同じ形の複数ユーザーの権限モデルにする。ユーザ�
 
 - 2026-11-21:入れ物を実装した(`kernel::cred`、`Stat` の所有者、`openat` と実行の権限の確認、`/etc/passwd`)。`docs/notes/p2-01-credentials.md`
 - 2026-12-06:ユーザーを変えられるようにした。保存 ID(suid / sgid)、`setuid` / `setgid` / `setreuid` / `setregid` / `setresuid` / `setresgid` / `getresuid` / `getresgid` / `setgroups` / `setfsuid` / `setfsgid`、setuid / setgid ビットのファイルの実行、補助ベクタの `AT_UID` など と `AT_SECURE`。`docs/notes/p3-15-setuid.md`
+- 2026-12-06:シグナルを送る権限を確かめるようにした(送る側の実か実効 ID が、受ける側の実か保存 ID と同じか root)。`docs/notes/p3-16-signal-permission.md`

@@ -103,6 +103,7 @@ pub fn kill(p: &mut Process, pid: i64, sig: u64) -> Result<u64, Errno> {
     }
     let pid = pid as i32;
     if pid > 0 {
+        check_permission(p, pid as Pid, sig)?;
         PROCESSES.send_group(pid as Pid, sig as u32)?;
         return Ok(0);
     }
@@ -122,18 +123,42 @@ pub fn kill(p: &mut Process, pid: i64, sig: u64) -> Result<u64, Errno> {
     if targets.is_empty() {
         return Err(Errno::ESRCH);
     }
+    // 送ってよい相手にだけ送る。1 つも送れなければ EPERM
+    let mut sent = false;
     for t in targets {
-        PROCESSES.send_group(t, sig as u32)?;
+        if check_permission(p, t, sig).is_ok() {
+            PROCESSES.send_group(t, sig as u32)?;
+            sent = true;
+        }
     }
-    Ok(0)
+    if sent { Ok(0) } else { Err(Errno::EPERM) }
+}
+
+/// スレッド `target` にシグナル `sig` を送ってよいか(ADR-0005)。SIGCONT は同じセッションなら
+/// いつでも送れる(シェルが、su などで別のユーザーになったジョブを続けさせるため。Linux と同じ)
+fn check_permission(p: &Process, target: Pid, sig: u64) -> Result<(), Errno> {
+    let ids = PROCESSES.ids_of(target).ok_or(Errno::ESRCH)?;
+    let same_session = || {
+        let mine = PROCESSES.job_of(p.tgid).map(|(_, sid)| sid);
+        let theirs = PROCESSES.job_of(target).map(|(_, sid)| sid);
+        mine.is_some() && mine == theirs
+    };
+    if p.cred.may_signal(ids) || (sig == crate::signal::SIGCONT as u64 && same_session()) {
+        Ok(())
+    } else {
+        Err(Errno::EPERM)
+    }
 }
 
 /// tgkill(tgid, tid, sig) / tkill(tid, sig):スレッドを指して送る
-pub fn tgkill(_p: &mut Process, tgid: Option<u64>, tid: u64, sig: u64) -> Result<u64, Errno> {
+pub fn tgkill(p: &mut Process, tgid: Option<u64>, tid: u64, sig: u64) -> Result<u64, Errno> {
     if sig != 0 && !valid(sig) {
         return Err(Errno::EINVAL);
     }
     let tid = tid as Pid;
+    if PROCESSES.group_of(tid).is_some() {
+        check_permission(p, tid, sig)?;
+    }
     match PROCESSES.group_of(tid) {
         Some(g) if tgid.is_none_or(|t| t as Pid == g) => {
             if sig != 0 {

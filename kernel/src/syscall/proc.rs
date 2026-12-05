@@ -204,6 +204,7 @@ fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, 
     // ここからは戻れない(失敗しても今のプロセスはそのまま、はここまで)
     p.mem = mem;
     p.cred = cred;
+    PROCESSES.set_ids(p.pid, p.cred.ids());
     // vfork の子なら、もう親のメモリを使わないので、親を起こす
     p.vfork_release = None;
     p.fds.close_on_exec();

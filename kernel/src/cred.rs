@@ -30,6 +30,13 @@ impl BitOr for Access {
     }
 }
 
+/// シグナルを受ける側の確認に使う ID(実と保存)。プロセスの表がスレッドごとに持つ
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ids {
+    pub uid: u32,
+    pub suid: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credentials {
     /// 実ユーザー ID(誰が動かしたか)
@@ -135,6 +142,23 @@ impl Credentials {
         self.sgid = self.egid;
     }
 
+    /// シグナルの確認に使う、このスレッドの ID
+    pub fn ids(&self) -> Ids {
+        Ids {
+            uid: self.uid,
+            suid: self.suid,
+        }
+    }
+
+    /// ID が `target` のスレッドにシグナルを送ってよいか。自分の実か実効 ID が、相手の実か
+    /// 保存 ID と同じならよい(setuid のプログラムも、動かした人は止められる)。root は誰にでも
+    pub fn may_signal(&self, target: Ids) -> bool {
+        self.privileged()
+            || [self.uid, self.euid]
+                .iter()
+                .any(|me| *me == target.uid || *me == target.suid)
+    }
+
     fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
     }
@@ -167,9 +191,9 @@ impl Credentials {
 }
 
 /// 実・実効・保存の 3 つの ID
-type Ids<'a> = (&'a mut u32, &'a mut u32, &'a mut u32);
+type IdSlots<'a> = (&'a mut u32, &'a mut u32, &'a mut u32);
 
-fn set_id(privileged: bool, (r, e, s): Ids, id: u32) -> Result<(), Errno> {
+fn set_id(privileged: bool, (r, e, s): IdSlots, id: u32) -> Result<(), Errno> {
     if privileged {
         (*r, *e, *s) = (id, id, id);
     } else if id == *r || id == *s {
@@ -182,7 +206,7 @@ fn set_id(privileged: bool, (r, e, s): Ids, id: u32) -> Result<(), Errno> {
 
 fn set_re(
     privileged: bool,
-    (r, e, s): Ids,
+    (r, e, s): IdSlots,
     new_r: Option<u32>,
     new_e: Option<u32>,
 ) -> Result<(), Errno> {
@@ -210,7 +234,7 @@ fn set_re(
 
 fn set_res(
     privileged: bool,
-    (r, e, s): Ids,
+    (r, e, s): IdSlots,
     new_r: Option<u32>,
     new_e: Option<u32>,
     new_s: Option<u32>,
@@ -413,5 +437,33 @@ mod tests {
         c.euid = 7;
         c.exec_file(&file(0o755, 0, 0));
         assert_eq!(ids(&c), (1000, 7, 7));
+    }
+
+    #[test]
+    fn a_user_may_signal_only_processes_of_the_same_user() {
+        // 送る側の実か実効 ID が、相手の実か保存 ID と同じなら送れる。root は誰にでも
+        let me = user(1000, 100);
+        assert!(me.may_signal(Ids {
+            uid: 1000,
+            suid: 1000
+        }));
+        assert!(!me.may_signal(Ids { uid: 0, suid: 0 }));
+        assert!(!me.may_signal(Ids {
+            uid: 2000,
+            suid: 2000
+        }));
+        // setuid のプログラム(実 1000、保存 0):動かした人は止められる
+        assert!(me.may_signal(Ids { uid: 1000, suid: 0 }));
+        assert!(Credentials::root().may_signal(Ids {
+            uid: 2000,
+            suid: 2000
+        }));
+        // 実効だけが合っていてもよい
+        let mut c = user(3000, 100);
+        c.euid = 2000;
+        assert!(c.may_signal(Ids {
+            uid: 2000,
+            suid: 2000
+        }));
     }
 }
