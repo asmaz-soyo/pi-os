@@ -484,6 +484,29 @@ pub const GPIO_SCRIPT: &[(&str, &str)] = &[
     ("$ ", "exit\r"),
 ];
 
+/// virt でジョブ制御を確かめる入力。自作のシェルと BusyBox の ash で、Ctrl-C(\x03)で前面の
+/// ジョブを終わらせ、Ctrl-Z(\x1a)で止めて fg で続ける。キーを打つのは、ジョブが前面になってから
+/// 出す印(ready、go)を見てから。自作のシェルは空白で区切るだけなので、sh -c の中の空白は ${IFS}
+pub const JOBS_SCRIPT: &[(&str, &str)] = &[
+    ("$ ", "busybox sh -c echo${IFS}first\"\"-mark;exec${IFS}sleep${IFS}30\r"),
+    ("first-mark", "\x03"),
+    ("$ ", "busybox sh -c echo${IFS}second\"\"-mark;sleep${IFS}1;echo${IFS}second\"\"-done\r"),
+    ("second-mark", "\x1a"),
+    ("$ ", "fg\r"),
+    ("second-done", ""),
+    ("$ ", "busybox env PS1=jobs> busybox sh\r"),
+    ("jobs>", "sh -c 'echo third\"\"-mark; sleep 1; echo third\"\"-done'\r"),
+    ("third-mark", "\x1a"),
+    ("jobs>", "jobs\r"),
+    ("jobs>", "fg\r"),
+    ("third-done", ""),
+    ("jobs>", "sh -c 'echo fourth\"\"-mark; exec sleep 30'\r"),
+    ("fourth-mark", "\x03"),
+    ("jobs>", "echo status $?\r"),
+    ("jobs>", "exit\r"),
+    ("$ ", "exit\r"),
+];
+
 fn to_script(script: &[(&str, &str)]) -> Vec<(String, String)> {
     script
         .iter()
@@ -526,6 +549,13 @@ fn snapshot_tests() -> Vec<Step> {
                     expected: "tests/snapshots/qemu-virt-gpio.txt".to_string(),
                     exit_code: 0,
                     script: to_script(GPIO_SCRIPT),
+                    cmd: bsp.qemu(&bsp.kernel_elf()).with_timeout(30),
+                });
+                // ジョブ制御(Ctrl-C、Ctrl-Z、fg)
+                steps.push(Step::Snapshot {
+                    expected: "tests/snapshots/qemu-virt-jobs.txt".to_string(),
+                    exit_code: 0,
+                    script: to_script(JOBS_SCRIPT),
                     cmd: bsp.qemu(&bsp.kernel_elf()).with_timeout(30),
                 });
             }

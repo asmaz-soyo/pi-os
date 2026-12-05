@@ -201,6 +201,11 @@ fn snapshot_plan_checks_boot_panic_and_fault_output_for_each_bsp() {
                  qemu-system-aarch64 {VIRT_ARGS} -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt",
                 GPIO_SCRIPT
             ),
+            format!(
+                "snapshot tests/snapshots/qemu-virt-jobs.txt (exit 0, script {:?}) <= timeout 30 \
+                 qemu-system-aarch64 {VIRT_ARGS} -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt",
+                JOBS_SCRIPT
+            ),
             build("bsp-raspi3"),
             snapshot("raspi3", 0, "bsp-raspi3", RASPI3_ARGS),
             build_demo("bsp-raspi3", "panic"),
@@ -355,6 +360,14 @@ fn gpio_script_presses_the_power_button_from_the_qemu_monitor() {
     assert_eq!(GPIO_SCRIPT[0], ("$ ", "svcman /etc/svcman-gpio.conf\r"));
     assert!(GPIO_SCRIPT.contains(&("(qemu) ", "system_powerdown\r")));
     assert_eq!(GPIO_SCRIPT.last(), Some(&("$ ", "exit\r")));
+}
+
+#[test]
+fn jobs_script_interrupts_and_stops_jobs_in_both_shells() {
+    assert!(JOBS_SCRIPT.contains(&("first-mark", "\x03")));
+    assert!(JOBS_SCRIPT.contains(&("second-mark", "\x1a")));
+    assert!(JOBS_SCRIPT.contains(&("jobs>", "fg\r")));
+    assert_eq!(JOBS_SCRIPT.last(), Some(&("$ ", "exit\r")));
 }
 
 #[test]

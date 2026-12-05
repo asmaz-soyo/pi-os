@@ -1,0 +1,33 @@
+...
+pi-os:/$ busybox sh -c echo${IFS}first""-mark;exec${IFS}sleep${IFS}30
+first-mark
+^C
+[exit 130]
+pi-os:/$ busybox sh -c echo${IFS}second""-mark;sleep${IFS}1;echo${IFS}second""-done
+second-mark
+^Z
+
+[{..}] stopped (fg to continue)
+[exit 148]
+pi-os:/$ fg
+second-done
+pi-os:/$ busybox env PS1=jobs> busybox sh
+...
+jobs>sh -c 'echo third""-mark; sleep 1; echo third""-done'
+third-mark
+^Z
+[1]+  Stopped                    sh -c "echo third\"\"-mark; sleep 1; echo third\"\"-done"
+jobs>jobs
+[1]+  Stopped                    sh -c "echo third\"\"-mark; sleep 1; echo third\"\"-done"
+jobs>fg
+sh -c "echo third\"\"-mark; sleep 1; echo third\"\"-done"
+third-done
+jobs>sh -c 'echo fourth""-mark; exec sleep 30'
+fourth-mark
+^C
+...
+jobs>echo status $?
+status 130
+jobs>exit
+pi-os:/$ exit
+init: /bin/sh exited with status 0
