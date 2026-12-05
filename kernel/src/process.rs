@@ -769,8 +769,8 @@ impl ProcessTable {
             .or(info.as_ref().map(|i| i.tgid))
             .unwrap_or(pid);
         drop(process);
+        // グループとセッション(jobs)は、ゾンビが回収されるまで残す(`reaped`)
         if tgid == pid {
-            self.jobs.lock().remove(&pid);
             self.stops.lock().remove(&pid);
             crate::itimer::forget(pid); // 区間タイマもプロセスのもの
         }
@@ -808,7 +808,17 @@ impl ProcessTable {
 
     /// 終わっていれば終わり方を返し、ゾンビを片付ける。
     pub fn try_wait(&self, pid: Pid) -> Option<ExitStatus> {
-        self.zombies.lock().remove(&pid).map(|(_, s)| s)
+        let status = self.zombies.lock().remove(&pid).map(|(_, s)| s);
+        if status.is_some() {
+            self.reaped(pid);
+        }
+        status
+    }
+
+    /// ゾンビが回収された:ここで初めてグループから抜ける。Linux と同じく、終わっても回収されるまでは
+    /// グループの一員(パイプラインの先頭がすぐ終わっても、次のコマンドをそのグループに入れられる)
+    fn reaped(&self, pid: Pid) {
+        self.jobs.lock().remove(&pid);
     }
 
     /// `ppid` の子(`pid` が Some ならその子だけ)のうち、終わったものを1つ片付けて返す。
@@ -854,6 +864,7 @@ impl ProcessTable {
             found.map(|child| (child, zombies.remove(&child).expect("found above").1))
         };
         if let Some((child, status)) = found {
+            self.reaped(child);
             // 子の時間(子自身と、子が回収した子孫)を親の「子の合計」に移す。
             // exit_group のあとまだ終わっていないスレッドの分も入れる
             let live = self
@@ -920,6 +931,33 @@ mod tests {
             Some(alloc::string::String::from("/"))
         );
         assert_eq!(table.with(6, |_| ()), None);
+    }
+
+    #[test]
+    fn a_zombie_stays_in_its_group_until_it_is_reaped() {
+        // シェルのパイプライン `echo x | nc ...`:1 つ目の子(グループの長)がすぐ終わっても、
+        // 回収されるまではグループは残り、2 つ目の子はそこに入れる(Linux と同じ)
+        let table = ProcessTable::new();
+        let (shell, _) = process();
+        table.insert(20, shell); // 親がいないので、自分がセッションの長
+        for pid in [21, 22] {
+            let (mut child, _) = process();
+            child.ppid = 20;
+            table.insert(pid, child);
+        }
+        table.setpgid(20, 21, 21).unwrap();
+        table.exit(21, ExitStatus::Code(0));
+        assert_eq!(table.job_of(21), Some((21, 20)), "ゾンビもグループにいる");
+        assert_eq!(table.setpgid(20, 22, 21), Ok(()));
+        // 回収すると、グループから消える
+        assert!(
+            table
+                .wait_child(20, Some(21), WaitFor::default())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(table.job_of(21), None);
+        assert_eq!(table.members_of(21), [22]);
     }
 
     const STOPPED_TOO: WaitFor = WaitFor {

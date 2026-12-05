@@ -512,6 +512,8 @@ pub const JOBS_SCRIPT: &[(&str, &str)] = &[
     ("jobs>", "sh -c 'echo fourth\"\"-mark; exec sleep 30'\r"),
     ("fourth-mark", "\x03"),
     ("jobs>", "echo status $?\r"),
+    // パイプラインの先頭(echo)はすぐ終わる。ゾンビのグループに次のコマンドを入れられること
+    ("jobs>", "echo pipe\"\"-mark | cat\r"),
     ("jobs>", "exit\r"),
     ("$ ", "exit\r"),
 ];

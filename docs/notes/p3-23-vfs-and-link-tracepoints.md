@@ -5,13 +5,13 @@
 ```text
 $ echo vfs net > /proc/pios/trace
 $ cat /etc/nope-pios; cat /etc/nope-pios; echo x | busybox nc 127.0.0.1 1
-$ echo off > /proc/pios/trace; cat /proc/pios/trace
-3.090228 10 lookup /etc hit
-3.092063 10 lookup /etc/nope-pios miss ENOENT (1799us)   ← 1 度目はディスクの ext2 に聞く
-3.126190 11 lookup /etc/nope-pios hit                    ← 2 度目は dentry キャッシュ(「無い」も覚える)
-4.002113 13 net_tx if0 54 bytes ipv4/tcp                  ← SYN
-4.002301 5 net_rx if0 54 bytes ipv4/tcp                   ← 届いた SYN(ループバックなので自分に戻る)
-4.002410 5 net_tx if0 54 bytes ipv4/tcp                   ← RST
+$ echo off > /proc/pios/trace; grep "nope\|net_" /proc/pios/trace
+3.493593 10 lookup /etc/nope-pios miss ENOENT (1492us)   ← 1 度目はディスクの ext2 に聞く
+3.524528 11 lookup /etc/nope-pios hit                    ← 2 度目は dentry キャッシュ(「無い」も覚える)
+3.576081 13 net_tx if0 52 bytes ipv4/tcp                  ← SYN
+3.576760 13 net_rx if0 52 bytes ipv4/tcp                  ← 同じ SYN が届く(ループバックなので自分に戻る)
+3.582396 13 net_tx if0 40 bytes ipv4/tcp                  ← RST(だれも待っていないポート)
+3.582548 13 net_rx if0 40 bytes ipv4/tcp
 ```
 
 ## vfs:名前を 1 つ探すたび

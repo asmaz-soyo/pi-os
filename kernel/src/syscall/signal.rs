@@ -123,12 +123,17 @@ pub fn kill(p: &mut Process, pid: i64, sig: u64) -> Result<u64, Errno> {
     if targets.is_empty() {
         return Err(Errno::ESRCH);
     }
-    // 送ってよい相手にだけ送る。1 つも送れなければ EPERM
+    // 送ってよい相手にだけ送る。1 つも送れなければ EPERM。グループにはまだ回収されていない
+    // ゾンビもいる(ESRCH)。Linux と同じく、ゾンビへのシグナルは黙って捨てて、送れたことにする
     let mut sent = false;
     for t in targets {
-        if check_permission(p, t, sig).is_ok() {
-            PROCESSES.send_group(t, sig as u32)?;
-            sent = true;
+        match check_permission(p, t, sig) {
+            Ok(()) => match PROCESSES.send_group(t, sig as u32) {
+                Ok(()) | Err(Errno::ESRCH) => sent = true,
+                Err(e) => return Err(e),
+            },
+            Err(Errno::ESRCH) => sent = true,
+            Err(_) => {}
         }
     }
     if sent { Ok(0) } else { Err(Errno::EPERM) }

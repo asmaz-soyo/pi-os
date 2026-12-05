@@ -25,6 +25,8 @@ fourth-mark
 ^C
 jobs>echo status $?
 status 130
+jobs>echo pipe""-mark | cat
+pipe-mark
 jobs>exit
 pi-os:/$ exit
 init: /bin/sh exited with status 0
