@@ -167,18 +167,27 @@ macro_rules! common_tests {
         fn heap_supports_box_vec_and_string_and_returns_memory() {
             extern crate alloc;
             // 測るあいだは切り替わらないようにする(ロックを持つと preempt_count が 0 でなくなる)。
-            // 切り替わると、スケジューラが終わったタスクのスタックをその場で返し、空きが増えてしまう
+            // 切り替わると、スケジューラが終わったタスクのスタックをその場で返し、空きが増えてしまう。
+            // ヒープは全部のコアで 1 つなので、ほかのコアがちょうど確保・解放すると空きの量がずれる。
+            // そのため数回までやり直し、一度でも元に戻れば返せている(毎回ずれるなら返していない)
             let no_preempt = kernel::sync::SpinLock::new(());
             let _guard = no_preempt.lock();
-            let before = kernel::mm::HEAP.free_bytes();
-            assert!(before > 0, "heap is initialized");
-            {
-                let b = alloc::boxed::Box::new(41u64);
-                let v: alloc::vec::Vec<u32> = (0..1000).collect();
-                let s = alloc::format!("{}-{}", *b + 1, v.len());
-                assert_eq!(s, "42-1000");
+            let mut returned = false;
+            for _ in 0..10 {
+                let before = kernel::mm::HEAP.free_bytes();
+                assert!(before > 0, "heap is initialized");
+                {
+                    let b = alloc::boxed::Box::new(41u64);
+                    let v: alloc::vec::Vec<u32> = (0..1000).collect();
+                    let s = alloc::format!("{}-{}", *b + 1, v.len());
+                    assert_eq!(s, "42-1000");
+                }
+                if kernel::mm::HEAP.free_bytes() == before {
+                    returned = true;
+                    break;
+                }
             }
-            assert_eq!(kernel::mm::HEAP.free_bytes(), before);
+            assert!(returned, "the heap got back what it handed out");
         }
 
         #[test_case]
