@@ -541,8 +541,15 @@ pub fn spawn_user(
         Some(path) => Some(vfs().0.lookup(&path)?),
         None => None,
     };
-    let loaded =
-        kernel::exec::load_with_interp(&mut mem, image, interp.as_deref(), argv, INIT_ENV, random)?;
+    let loaded = kernel::exec::load_with_interp(
+        &mut mem,
+        image,
+        interp.as_deref(),
+        argv,
+        INIT_ENV,
+        random,
+        kernel::exec::AuxIds::default(),
+    )?;
     let (vfs, console) = vfs();
     let mut process = Process::new(mem, loaded, vfs, console);
     process.new_space = new_user_space;

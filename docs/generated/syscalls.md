@@ -81,11 +81,22 @@
 | 135 | `rt_sigprocmask` | 4 |
 | 136 | `rt_sigpending` | 2 |
 | 139 | `rt_sigreturn` | 0 |
+| 143 | `setregid` | 2 |
+| 144 | `setgid` | 1 |
+| 145 | `setreuid` | 2 |
+| 146 | `setuid` | 1 |
+| 147 | `setresuid` | 3 |
+| 148 | `getresuid` | 3 |
+| 149 | `setresgid` | 3 |
+| 150 | `getresgid` | 3 |
+| 151 | `setfsuid` | 1 |
+| 152 | `setfsgid` | 1 |
 | 154 | `setpgid` | 2 |
 | 155 | `getpgid` | 1 |
 | 156 | `getsid` | 1 |
 | 157 | `setsid` | 0 |
 | 158 | `getgroups` | 2 |
+| 159 | `setgroups` | 2 |
 | 160 | `uname` | 1 |
 | 163 | `getrlimit` | 2 |
 | 164 | `setrlimit` | 2 |
@@ -136,4 +147,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 130 個
+合計 141 個

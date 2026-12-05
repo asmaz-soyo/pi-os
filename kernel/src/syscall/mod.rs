@@ -4,6 +4,7 @@
 //! 番号ごとのハンドラは `fs.rs`(ファイル)、`proc.rs`(プロセス)などに分けて置く。
 //! 未実装の番号は `ENOSYS` を返し、最初の1回だけログに出す(次に何を作るべきかが分かる)。
 
+mod cred;
 mod fs;
 mod futex;
 mod misc;
@@ -98,7 +99,18 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGPENDING: u64 = 136;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const SETREGID: u64 = 143;
+    pub const SETGID: u64 = 144;
+    pub const SETREUID: u64 = 145;
+    pub const SETUID: u64 = 146;
+    pub const SETRESUID: u64 = 147;
+    pub const GETRESUID: u64 = 148;
+    pub const SETRESGID: u64 = 149;
+    pub const GETRESGID: u64 = 150;
+    pub const SETFSUID: u64 = 151;
+    pub const SETFSGID: u64 = 152;
     pub const GETGROUPS: u64 = 158;
+    pub const SETGROUPS: u64 = 159;
     pub const UNAME: u64 = 160;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
@@ -371,11 +383,22 @@ table! {
         => |p, a| result(signal::rt_sigprocmask(p, a[0], a[1], a[2], a[3]));
     nr::RT_SIGPENDING, "rt_sigpending", 2 => |p, a| result(signal::rt_sigpending(p, a[0], a[1]));
     nr::RT_SIGRETURN, "rt_sigreturn", 0 => |p, a| Action::SigReturn;
+    nr::SETREGID, "setregid", 2 => |p, a| result(cred::setregid(p, a[0], a[1]));
+    nr::SETGID, "setgid", 1 => |p, a| result(cred::setgid(p, a[0]));
+    nr::SETREUID, "setreuid", 2 => |p, a| result(cred::setreuid(p, a[0], a[1]));
+    nr::SETUID, "setuid", 1 => |p, a| result(cred::setuid(p, a[0]));
+    nr::SETRESUID, "setresuid", 3 => |p, a| result(cred::setresuid(p, a[0], a[1], a[2]));
+    nr::GETRESUID, "getresuid", 3 => |p, a| result(cred::getresuid(p, a[0], a[1], a[2]));
+    nr::SETRESGID, "setresgid", 3 => |p, a| result(cred::setresgid(p, a[0], a[1], a[2]));
+    nr::GETRESGID, "getresgid", 3 => |p, a| result(cred::getresgid(p, a[0], a[1], a[2]));
+    nr::SETFSUID, "setfsuid", 1 => |p, a| Action::Return(p.cred.euid as u64);
+    nr::SETFSGID, "setfsgid", 1 => |p, a| Action::Return(p.cred.egid as u64);
     nr::SETPGID, "setpgid", 2 => |p, a| result(proc::setpgid(p, a[0], a[1]));
     nr::GETPGID, "getpgid", 1 => |p, a| result(proc::getpgid(p, a[0]));
     nr::GETSID, "getsid", 1 => |p, a| result(proc::getsid(p, a[0]));
     nr::SETSID, "setsid", 0 => |p, _a| result(proc::setsid(p));
     nr::GETGROUPS, "getgroups", 2 => |p, a| result(misc::getgroups(p, a[0], a[1]));
+    nr::SETGROUPS, "setgroups", 2 => |p, a| result(cred::setgroups(p, a[0], a[1]));
     nr::UNAME, "uname", 1 => |p, a| result(misc::uname(p, a[0]));
     nr::GETRLIMIT, "getrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], 0, a[1]));
     nr::SETRLIMIT, "setrlimit", 2 => |p, a| result(misc::prlimit64(p, 0, a[0], a[1], 0));
@@ -518,6 +541,8 @@ pub fn dispatch(p: &mut Process, nr: u64, a: [u64; 6]) -> Action {
 
 #[cfg(test)]
 mod tests_chmod;
+#[cfg(test)]
+mod tests_cred;
 #[cfg(test)]
 mod tests_eth;
 #[cfg(test)]

@@ -212,7 +212,40 @@ pub fn load(
     envp: &[&[u8]],
     random: [u8; 16],
 ) -> Result<Loaded, Errno> {
-    load_with_interp(mem, image, None::<&[u8]>, argv, envp, random)
+    load_with_interp(
+        mem,
+        image,
+        None::<&[u8]>,
+        argv,
+        envp,
+        random,
+        AuxIds::default(),
+    )
+}
+
+/// 補助ベクタで新しいプログラムに知らせる、動かしている人の ID
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuxIds {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+}
+
+impl AuxIds {
+    pub fn of(c: &crate::cred::Credentials) -> Self {
+        Self {
+            uid: c.uid,
+            euid: c.euid,
+            gid: c.gid,
+            egid: c.egid,
+        }
+    }
+
+    /// 実と実効が違う(setuid / setgid で権限が上がった)。環境変数を信用してはいけない
+    fn secure(&self) -> bool {
+        self.uid != self.euid || self.gid != self.egid
+    }
 }
 
 /// プログラムを読み込む。動的リンクなら `interp`(PT_INTERP のパスのファイル)も読み込み、
@@ -225,6 +258,7 @@ pub fn load_with_interp<I: Image + ?Sized>(
     argv: &[&[u8]],
     envp: &[&[u8]],
     random: [u8; 16],
+    ids: AuxIds,
 ) -> Result<Loaded, Errno> {
     let head = read_headers(image)?;
     let elf = elf::parse(&head, image.size())?;
@@ -261,7 +295,7 @@ pub fn load_with_interp<I: Image + ?Sized>(
         entry: main_entry,
         base,
     };
-    let sp = build_stack(mem, &at, argv, envp, random)?;
+    let sp = build_stack(mem, &at, argv, envp, random, ids)?;
     Ok(Loaded {
         entry: start,
         sp,
@@ -295,6 +329,7 @@ fn build_stack(
     argv: &[&[u8]],
     envp: &[&[u8]],
     random: [u8; 16],
+    ids: AuxIds,
 ) -> Result<u64, Errno> {
     // Linux と同じ並べ方:一番上に 8 バイトの 0、その下に argv と envp の文字列を、argv[0] から順に
     // 低い所から高い所へ続けて並べる(libuv の uv_setup_args などは、この並びを前提にする)。
@@ -340,11 +375,11 @@ fn build_stack(
         (AT_HWCAP, hwcaps().0),
         (AT_HWCAP2, hwcaps().1),
         (AT_ENTRY, elf.entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_SECURE, 0),
+        (AT_UID, ids.uid as u64),
+        (AT_EUID, ids.euid as u64),
+        (AT_GID, ids.gid as u64),
+        (AT_EGID, ids.egid as u64),
+        (AT_SECURE, ids.secure() as u64),
         (AT_RANDOM, random_ptr),
         (AT_NULL, 0),
     ]);
@@ -562,6 +597,35 @@ mod tests {
     }
 
     #[test]
+    fn the_aux_vector_tells_the_program_who_runs_it() {
+        // setuid のプログラム(実 1000、実効 0):AT_SECURE が 1 になり、musl は LD_PRELOAD
+        // などの危ない環境変数を無視する
+        let (mut mem, _) = memory();
+        let ids = AuxIds {
+            uid: 1000,
+            euid: 0,
+            gid: 100,
+            egid: 100,
+        };
+        let loaded = load_with_interp(
+            &mut mem,
+            dynamic_program().as_slice(),
+            Some(interpreter_image().as_slice()),
+            &[b"prog"],
+            &[],
+            [0; 16],
+            ids,
+        )
+        .unwrap();
+        let aux = aux_of(&mut mem, loaded.sp);
+        assert_eq!(
+            [aux[&AT_UID], aux[&AT_EUID], aux[&AT_GID], aux[&AT_EGID]],
+            [1000, 0, 100, 100]
+        );
+        assert_eq!(aux[&AT_SECURE], 1);
+    }
+
+    #[test]
     fn the_interpreter_path_is_read_from_pt_interp() {
         assert_eq!(
             interpreter(dynamic_program().as_slice())
@@ -583,6 +647,7 @@ mod tests {
             &[b"prog"],
             &[],
             [0; 16],
+            AuxIds::default(),
         )
         .unwrap();
         // 動き出すのは動的リンカの入口(置いた場所 + 0x100)

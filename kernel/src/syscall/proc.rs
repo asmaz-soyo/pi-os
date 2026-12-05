@@ -188,6 +188,9 @@ fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, 
         Some(path) => Some(p.vfs.lookup(&path)?),
         None => None,
     };
+    // setuid / setgid ビットのファイルなら、そのファイルの所有者として動く
+    let mut cred = p.cred.clone();
+    cred.exec_file(&image.stat());
     // ファイルから少しずつ読んで読み込む(全体をカーネルのヒープに置かない)
     let loaded = crate::exec::load_with_interp(
         &mut mem,
@@ -196,8 +199,11 @@ fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, 
         &argv_refs,
         &envp_refs,
         random,
+        crate::exec::AuxIds::of(&cred),
     )?;
+    // ここからは戻れない(失敗しても今のプロセスはそのまま、はここまで)
     p.mem = mem;
+    p.cred = cred;
     // vfork の子なら、もう親のメモリを使わないので、親を起こす
     p.vfork_release = None;
     p.fds.close_on_exec();

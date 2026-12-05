@@ -366,6 +366,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn a_root_process_drops_to_a_user_and_a_setuid_file_lifts_it_back() {
+            assert_eq!(boot::run_program("/bin/setuid", &[b"setuid"]), Ok(0));
+        }
+
+        #[test_case]
         fn a_task_woken_for_another_core_runs_there_without_waiting_for_a_tick() {
             assert_eq!(boot::run_program("/bin/ipiwake", &[b"ipiwake"]), Ok(0));
         }
