@@ -19,4 +19,9 @@ pub trait IrqController {
     fn pending_for_cpu(&mut self, _cpu: usize) -> Option<u32> {
         self.pending()
     }
+    /// コア `cpu` が受けた `irq` の処理が終わったことを伝える(そのコアの上で呼ぶ)。
+    /// コア間割り込みは、終わらせ方がコアごとに違う(送り元の番号を返す、コアのメールボックスを消す)
+    fn end_of_interrupt_for_cpu(&mut self, irq: u32, _cpu: usize) {
+        self.end_of_interrupt(irq)
+    }
 }

@@ -120,6 +120,50 @@ pub struct Platform {
     pub kick: fn(),
     /// アイドルタスクが、起こされるか割り込みが来るまで眠る
     pub idle_wait: fn(),
+    /// コア `cpu` に「選び直して」と頼む(コア間割り込み)
+    pub resched_cpu: fn(cpu: usize),
+}
+
+/// 起きたタスク(優先度 `prio`)のために、どのコアに選び直してもらうか。`running` は
+/// (コア, そこで動いているタスクの優先度。アイドルなら None)。アイドルのコアがあれば、そのコアが
+/// 列から拾う(`kick` で足りる)ので頼まない。なければ、`prio` より低い中で一番低いタスクのコア
+pub fn cpu_to_preempt(running: &[(usize, Option<u8>)], prio: u8) -> Option<usize> {
+    if running.iter().any(|(_, p)| p.is_none()) {
+        return None;
+    }
+    running
+        .iter()
+        .filter_map(|&(cpu, p)| p.map(|p| (cpu, p)))
+        .filter(|&(_, p)| p < prio)
+        .min_by_key(|&(cpu, p)| (p, cpu))
+        .map(|(cpu, _)| cpu)
+}
+
+/// 起きたタスク `tid` のために選び直してもらうコア(このコアなら None:呼び出し元が
+/// `request_resched` する)。スケジューラのロックの中で呼ぶ
+fn preempt_target(s: &Scheduler, tid: Tid) -> Option<usize> {
+    let prio = s.tasks.get(&tid)?.priority;
+    let me = cpu_id();
+    let priority_on = |cpu: usize| {
+        let cur = s.current[cpu];
+        if Some(cur) == s.idle[cpu] {
+            None
+        } else {
+            Some(s.tasks.get(&cur).map_or(0, |t| t.priority))
+        }
+    };
+    // このコアで動いているタスクより上なら、このコアが切り替える
+    if priority_on(me).is_none_or(|p| p < prio) {
+        return None;
+    }
+    // 割り込みのハンドラからも呼ばれるので、ヒープを使わない
+    let mut running = [(0, None); MAX_CPUS];
+    let mut n = 0;
+    for cpu in (0..MAX_CPUS).filter(|&cpu| crate::percpu::ONLINE.is_online(cpu)) {
+        running[n] = (cpu, priority_on(cpu));
+        n += 1;
+    }
+    cpu_to_preempt(&running[..n], prio)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,6 +632,7 @@ pub fn wake(tid: Tid) {
     if PLATFORM.get().is_none() {
         return;
     }
+    let mut target = None;
     if let Some(s) = SCHED.lock_irqsave().as_mut()
         && let Some(task) = s.tasks.get_mut(&tid)
     {
@@ -597,12 +642,16 @@ pub fn wake(tid: Tid) {
                 task.wake_at = None;
                 s.rq.push(tid);
                 publish_queue_len(s);
+                target = preempt_target(s, tid);
             }
             State::Dead => {}
             _ => task.woken = true,
         }
     }
     (platform().kick)();
+    if let Some(cpu) = target {
+        (platform().resched_cpu)(cpu);
+    }
     request_resched();
 }
 
@@ -695,6 +744,27 @@ pub fn task_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_woken_task_asks_the_core_running_the_lowest_priority_below_it() {
+        // (コア, そのコアで動いているタスクの優先度。None はアイドル)
+        let busy = [(0, Some(50)), (1, Some(0)), (2, Some(5)), (3, Some(0))];
+        // 優先度 10 のタスク:コア 1 と 3(優先度 0)のどちらか。番号の小さい方
+        assert_eq!(cpu_to_preempt(&busy, 10), Some(1));
+        // 優先度 3:0 のコアだけが下
+        assert_eq!(cpu_to_preempt(&busy, 3), Some(1));
+        // 普通のタスク(0)は、ほかのコアを止めない(ティックで順番が来る)
+        assert_eq!(cpu_to_preempt(&busy, 0), None);
+        // どのコアも上なら頼まない
+        assert_eq!(cpu_to_preempt(&[(0, Some(50)), (1, Some(60))], 10), None);
+    }
+
+    #[test]
+    fn an_idle_core_is_woken_with_an_event_not_an_interrupt() {
+        // アイドルのコアがあれば、そのコアが列から拾う(sev で足りる)ので頼まない
+        let some_idle = [(0, Some(50)), (1, None), (2, Some(0))];
+        assert_eq!(cpu_to_preempt(&some_idle, 10), None);
+    }
 
     #[test]
     fn a_reserved_run_queue_does_not_grow_while_tasks_are_queued() {

@@ -28,6 +28,10 @@ static UART: SpinLock<Pl011<MmioRegion>> =
 static INTC: SpinLock<LocalIntc<MmioRegion>> = SpinLock::new(LocalIntc::new(unsafe {
     MmioRegion::new(device_va(LOCAL_INTC_PHYS))
 }));
+/// メールボックスを立てるだけの窓口。割り込みのハンドラからも使うので、`INTC` のロックとは別
+// SAFETY: 同じローカルペリフェラルだが、こちらはメールボックスを立てるレジスタだけを触る
+static MAILBOX_REGS: SpinLock<MmioRegion> =
+    SpinLock::new(unsafe { MmioRegion::new(device_va(LOCAL_INTC_PHYS)) });
 
 struct Board;
 
@@ -65,6 +69,13 @@ impl boot::Board for Board {
 
     fn init_devices() {
         UART.lock().init(UART_CLOCK_HZ, 115_200);
+    }
+
+    /// メールボックス 0(要因のビット 4)
+    const IPI_IRQ: Option<u32> = Some(bcm2836_local_intc::MAILBOX0_IRQ);
+
+    fn send_ipi(cpu: usize) {
+        bcm2836_local_intc::send_mailbox(&mut *MAILBOX_REGS.lock_irqsave(), cpu);
     }
 }
 

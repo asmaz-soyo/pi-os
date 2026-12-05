@@ -357,6 +357,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn a_task_woken_for_another_core_runs_there_without_waiting_for_a_tick() {
+            assert_eq!(boot::run_program("/bin/ipiwake", &[b"ipiwake"]), Ok(0));
+        }
+
+        #[test_case]
         fn four_threads_run_at_the_same_time_on_four_cores() {
             assert_eq!(boot::run_program("/bin/parallel", &[b"parallel"]), Ok(0));
         }

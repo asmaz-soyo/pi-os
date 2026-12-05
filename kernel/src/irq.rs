@@ -76,7 +76,7 @@ impl IrqTable {
                     self.unhandled.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            intc.end_of_interrupt(irq);
+            intc.end_of_interrupt_for_cpu(irq, cpu);
         }
     }
 

@@ -38,6 +38,10 @@ static INTC: SpinLock<GicV2<MmioRegion>> = SpinLock::new(GicV2::new(
     unsafe { MmioRegion::new(device_va(GICD_PHYS)) },
     unsafe { MmioRegion::new(device_va(GICC_PHYS)) },
 ));
+/// SGI を送る(GICD_SGIR に書く)だけの窓口。割り込みのハンドラからも使うので、`INTC` のロックとは別
+// SAFETY: 同じ GICD だが、こちらは GICD_SGIR だけを触る
+static SGI_REGS: SpinLock<MmioRegion> =
+    SpinLock::new(unsafe { MmioRegion::new(device_va(GICD_PHYS)) });
 
 const VIRTIO_SLOTS: [usize; 32] = {
     let mut slots = [0; 32];
@@ -84,6 +88,13 @@ impl boot::Board for Board {
     /// PSCI の CPU_ON(MPIDR の Aff0 がコアの番号)
     fn start_cpu(cpu: usize, entry: hal::addr::PhysAddr) -> bool {
         arch_aarch64::cpu::psci_cpu_on(cpu as u64, entry.0, cpu as u64) == 0
+    }
+
+    /// SGI 0(番号もそのまま 0)
+    const IPI_IRQ: Option<u32> = Some(0);
+
+    fn send_ipi(cpu: usize) {
+        gicv2::send_sgi(&mut *SGI_REGS.lock_irqsave(), 0, cpu);
     }
 
     fn init_devices() {

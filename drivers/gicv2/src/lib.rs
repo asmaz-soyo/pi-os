@@ -14,6 +14,8 @@ pub const GICD_CTLR: usize = 0x000;
 pub const GICD_ISENABLER: usize = 0x100;
 /// 1 バイトずつ、割り込みを届ける CPU(ビット 0 = CPU0)。32 番以上(SPI)で設定が要る
 pub const GICD_ITARGETSR: usize = 0x800;
+/// ソフトウェアが出す割り込み(SGI、0〜15 番)を送る。ビット 16〜23 が届け先のコア
+pub const GICD_SGIR: usize = 0xf00;
 
 // CPU インターフェースのレジスタ
 pub const GICC_CTLR: usize = 0x000;
@@ -27,14 +29,29 @@ pub const GICC_EOIR: usize = 0x010;
 /// 「保留中の割り込みはない」を表す番号
 pub const SPURIOUS: u32 = 1023;
 
+/// コア `cpu` に SGI `sgi` を送る(コア間割り込み)。レジスタへの 1 回の書き込みなので、
+/// 割り込みコントローラのロックの外から(割り込みのハンドラの中からも)呼べる
+pub fn send_sgi(gicd: &mut impl Mmio, sgi: u32, cpu: usize) {
+    gicd.write(GICD_SGIR, (1 << (16 + cpu)) | (sgi & 0xf));
+}
+
+/// 扱えるコアの数(GICv2 は 8 まで)
+const MAX_CPUS: usize = 8;
+
 pub struct GicV2<M: Mmio> {
     gicd: M,
     gicc: M,
+    /// コアごとの、処理中の割り込みの IAR の値そのまま(SGI は送り元のコアの番号を含む)
+    active: [u32; MAX_CPUS],
 }
 
 impl<M: Mmio> GicV2<M> {
     pub const fn new(gicd: M, gicc: M) -> Self {
-        Self { gicd, gicc }
+        Self {
+            gicd,
+            gicc,
+            active: [SPURIOUS; MAX_CPUS],
+        }
     }
 
     pub fn init(&mut self) {
@@ -83,6 +100,23 @@ impl<M: Mmio> IrqController for GicV2<M> {
 
     fn end_of_interrupt(&mut self, irq: u32) {
         self.gicc.write(GICC_EOIR, irq);
+    }
+
+    fn pending_for_cpu(&mut self, cpu: usize) -> Option<u32> {
+        let iar = self.gicc.read(GICC_IAR);
+        let id = iar & 0x3ff;
+        if id == SPURIOUS {
+            return None;
+        }
+        self.active[cpu] = iar;
+        Some(id)
+    }
+
+    /// SGI の IAR には送り元のコアの番号が入っている。EOIR には、読んだ値をそのまま書く
+    fn end_of_interrupt_for_cpu(&mut self, irq: u32, cpu: usize) {
+        let iar = core::mem::replace(&mut self.active[cpu], SPURIOUS);
+        let value = if iar & 0x3ff == irq { iar } else { irq };
+        self.gicc.write(GICC_EOIR, value);
     }
 }
 
@@ -151,5 +185,24 @@ mod tests {
         let mut gic = gic();
         gic.end_of_interrupt(30);
         assert_eq!(gic.cpu_interface().writes(), [(GICC_EOIR, 30)]);
+    }
+
+    #[test]
+    fn an_sgi_is_sent_to_one_core_through_sgir() {
+        // 届け先のコアはビット 16 + n、SGI の番号は下の 4 ビット
+        let mut gicd = FakeMmio::new();
+        send_sgi(&mut gicd, 0, 2);
+        assert_eq!(gicd.writes(), [(GICD_SGIR, 1 << 18)]);
+    }
+
+    #[test]
+    fn the_end_of_an_sgi_writes_back_the_whole_iar_value() {
+        // SGI の IAR には送り元のコアの番号(ビット 10〜12)が入る。EOIR にはそれも含めて書く
+        let mut gic = gic();
+        let from_cpu3 = 3 << 10; // SGI 0 番、送り元はコア 3
+        gic.cpu_interface_mut().queue_reads(GICC_IAR, &[from_cpu3]);
+        assert_eq!(gic.pending_for_cpu(1), Some(0));
+        gic.end_of_interrupt_for_cpu(0, 1);
+        assert_eq!(gic.cpu_interface().writes(), [(GICC_EOIR, from_cpu3)]);
     }
 }

@@ -64,6 +64,11 @@ pub trait Board: 'static {
     fn start_cpu(_cpu: usize, _entry: PhysAddr) -> bool {
         false
     }
+    /// コア間割り込みの番号(ないボードは None)
+    const IPI_IRQ: Option<u32> = None;
+    /// コア `cpu` にコア間割り込みを送る。割り込みのハンドラからも呼ぶので、
+    /// 割り込みコントローラのロック(`intc`)を取らない
+    fn send_ipi(_cpu: usize) {}
 }
 
 /// デバイスの物理アドレスを、カーネルから見える仮想アドレスにする(BSP の static の初期化用)。
@@ -255,6 +260,7 @@ fn init_scheduler() {
         before_switch: user::switch_address_space,
         kick: arch_aarch64::cpu::send_event,
         idle_wait: idle_wait,
+        resched_cpu: resched_cpu,
     });
 }
 
@@ -368,12 +374,30 @@ fn idle_wait() {
 /// 起きたコアでの、ボードに合わせた準備(`start_secondaries` が `B` に合わせて入れる)
 static SECONDARY_SETUP: spin::Once<fn(usize)> = spin::Once::new();
 
+/// コア間割り込みの送り方(`start_timer` が `B` に合わせて入れる)
+static SEND_IPI: spin::Once<fn(usize)> = spin::Once::new();
+
+/// スケジューラから:コア `cpu` に選び直してもらう
+fn resched_cpu(cpu: usize) {
+    if let Some(send) = SEND_IPI.get() {
+        send(cpu);
+    }
+}
+
+/// コア間割り込み:このコアで選び直す(割り込みの戻り道で切り替わる)
+fn ipi_irq() {
+    kernel::sched::request_resched();
+}
+
 /// このコアの割り込みの口を開き、このコアのタイマを始める
 fn secondary_setup<B: Board>(cpu: usize) {
     {
         let mut intc = B::intc().lock_irqsave();
         intc.init_cpu(cpu);
         intc.enable_for_cpu(B::TIMER_IRQ, cpu);
+        if let Some(ipi) = B::IPI_IRQ {
+            intc.enable_for_cpu(ipi, cpu);
+        }
     }
     kernel::time::CLOCK.start_this_cpu(&mut GenericTimer);
 }
@@ -525,6 +549,13 @@ fn start_timer<B: Board>() {
         .register(B::TIMER_IRQ, "timer", timer_tick)
         .expect("timer irq number is valid");
     B::intc().lock().enable(B::TIMER_IRQ);
+    if let Some(ipi) = B::IPI_IRQ {
+        kernel::irq::IRQS
+            .register(ipi, "resched", ipi_irq)
+            .expect("ipi number is valid");
+        B::intc().lock().enable_for_cpu(ipi, 0);
+        SEND_IPI.call_once(|| B::send_ipi);
+    }
     if let Some(irq) = B::UART_IRQ {
         kernel::irq::IRQS
             .register(irq, "uart", uart_irq::<B>)

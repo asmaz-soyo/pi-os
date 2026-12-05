@@ -16,6 +16,21 @@ pub const CORE0_IRQ_SOURCE: usize = 0x60;
 /// 非セキュアの物理タイマ(CNTP、EL1 から使うタイマ)
 pub const CNTPNSIRQ: u32 = 1;
 
+/// コア0のメールボックスの割り込みの制御(ビット 0〜3 = メールボックス 0〜3)
+pub const CORE0_MBOX_INT_CTRL: usize = 0x50;
+/// コア0のメールボックス 0 を立てる(1 を書いたビットが立つ。コアごとに 0x10 ずつ)
+pub const CORE0_MBOX0_SET: usize = 0x80;
+/// コア0のメールボックス 0 を読む・消す(1 を書いたビットが消える。コアごとに 0x10 ずつ)
+pub const CORE0_MBOX0_RDCLR: usize = 0xc0;
+/// メールボックス 0 の割り込み(要因のビット 4)。コア間割り込みに使う
+pub const MAILBOX0_IRQ: u32 = 4;
+
+/// コア `cpu` のメールボックス 0 を立てる(コア間割り込み)。レジスタへの 1 回の書き込みなので、
+/// 割り込みコントローラのロックの外から(割り込みのハンドラの中からも)呼べる
+pub fn send_mailbox(regs: &mut impl Mmio, cpu: usize) {
+    regs.write(CORE0_MBOX0_SET + 0x10 * cpu, 1);
+}
+
 pub struct LocalIntc<M: Mmio> {
     regs: M,
     enabled: u32,
@@ -50,11 +65,23 @@ impl<M: Mmio> IrqController for LocalIntc<M> {
     /// タイマの割り込みは、タイマ側を再設定すると下がるので、ここでは何もしない。
     fn end_of_interrupt(&mut self, _irq: u32) {}
 
-    /// コア `cpu` のタイマの割り込みを IRQ にする(制御のレジスタはコアごとに 4 バイトずつ)
+    /// コア `cpu` のタイマかメールボックス 0 の割り込みを IRQ にする
+    /// (制御のレジスタはコアごとに 4 バイトずつ)
     fn enable_for_cpu(&mut self, irq: u32, cpu: usize) {
         self.enabled |= 1 << irq;
-        self.regs
-            .write(CORE0_TIMER_INT_CTRL + 4 * cpu, self.enabled & 0xf);
+        if irq == MAILBOX0_IRQ {
+            self.regs.write(CORE0_MBOX_INT_CTRL + 4 * cpu, 1);
+        } else {
+            self.regs
+                .write(CORE0_TIMER_INT_CTRL + 4 * cpu, self.enabled & 0xf);
+        }
+    }
+
+    /// メールボックスは、消すまで割り込みが立ち続ける
+    fn end_of_interrupt_for_cpu(&mut self, irq: u32, cpu: usize) {
+        if irq == MAILBOX0_IRQ {
+            self.regs.write(CORE0_MBOX0_RDCLR + 0x10 * cpu, 0xffff_ffff);
+        }
     }
 
     fn pending_for_cpu(&mut self, cpu: usize) -> Option<u32> {
@@ -106,5 +133,27 @@ mod tests {
         let mut intc = LocalIntc::new(FakeMmio::new());
         intc.end_of_interrupt(CNTPNSIRQ);
         assert!(intc.regs().writes().is_empty());
+    }
+
+    #[test]
+    fn mailbox_0_of_a_core_is_the_interrupt_between_cores() {
+        let mut intc = LocalIntc::new(FakeMmio::new());
+        // コア n のメールボックスの割り込みの制御は 0x50 + 4n(ビット 0 = メールボックス 0)
+        intc.enable_for_cpu(MAILBOX0_IRQ, 2);
+        assert_eq!(intc.regs().writes(), [(0x58, 1)]);
+        // 要因のビット 4
+        intc.regs_mut().queue_reads(0x68, &[1 << 4]);
+        assert_eq!(intc.pending_for_cpu(2), Some(MAILBOX0_IRQ));
+        // 終わったら、コア n のメールボックス 0 を消す(0xc0 + 0x10n に 1 を書いたビットが消える)
+        intc.end_of_interrupt_for_cpu(MAILBOX0_IRQ, 2);
+        assert_eq!(intc.regs().writes()[1], (0xe0, 0xffff_ffff));
+    }
+
+    #[test]
+    fn a_mailbox_is_sent_by_setting_a_bit_of_the_target_core() {
+        let mut regs = FakeMmio::new();
+        send_mailbox(&mut regs, 3);
+        // コア n のメールボックス 0 を立てるのは 0x80 + 0x10n
+        assert_eq!(regs.writes(), [(0xb0, 1)]);
     }
 }
