@@ -597,3 +597,32 @@ fn clone_fs_threads_share_the_working_directory_and_umask() {
     assert_eq!(cwd_of(&mut a), b"/etc");
     assert_eq!(cwd_of(&mut b), b"/etc");
 }
+
+#[test]
+fn wait4_reports_the_childs_cpu_time_and_adds_it_to_rusage_children() {
+    // 子(と、子が回収した孫)の CPU 時間は、親が回収したときに親の「子の合計」に入る
+    let (mut p, _) = process();
+    p.pid = 400;
+    p.tgid = 400;
+    PROCESSES.add_thread_time(402, (5_000_000_000, 0)); // 孫(子 401 が回収する)
+    PROCESSES.add_zombie(402, 401, ExitStatus::Code(0));
+    assert!(matches!(PROCESSES.wait_child(401, Some(402)), Ok(Some(_))));
+    PROCESSES.add_thread_time(401, (1_500_000_000, 250_000_000)); // 子自身(終わったスレッド)
+    PROCESSES.add_zombie(401, 400, ExitStatus::Code(0));
+    let ru = SCRATCH + 0x100;
+    assert_eq!(call(&mut p, nr::WAIT4, [401, 0, 0, ru, 0, 0]), 401);
+    // ru_utime = 子 1.5 秒 + 孫 5 秒、ru_stime = 0.25 秒
+    assert_eq!(
+        get(&mut p, ru, 32),
+        crate::syscall::rusage_bytes(6_500_000_000, 250_000_000)[..32]
+    );
+    const RUSAGE_CHILDREN: u64 = -1i64 as u64;
+    assert_eq!(
+        call(&mut p, nr::GETRUSAGE, [RUSAGE_CHILDREN, ru, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        get(&mut p, ru, 32),
+        crate::syscall::rusage_bytes(6_500_000_000, 250_000_000)[..32]
+    );
+}

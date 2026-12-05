@@ -420,7 +420,7 @@ table! {
     // 助言は無視してよい
     nr::MADVISE, "madvise", 3 => |p, a| result(mm::madvise(p, a[0], a[1], a[2]));
     nr::ACCEPT4, "accept4", 4 => |p, a| result(net::accept4(p, a[0], a[1], a[2], a[3]));
-    nr::WAIT4, "wait4", 4 => |p, a| result(proc::wait4(p, a[0] as i64, a[1], a[2]));
+    nr::WAIT4, "wait4", 4 => |p, a| result(proc::wait4(p, a[0] as i64, a[1], a[2], a[3]));
     nr::PRLIMIT64, "prlimit64", 4 => |p, a| result(misc::prlimit64(p, a[0], a[1], a[2], a[3]));
     nr::RENAMEAT2, "renameat2", 5
         => |p, a| result(fs::renameat2(p, a[0], a[1], a[2], a[3], a[4]));

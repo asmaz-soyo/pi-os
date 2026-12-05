@@ -189,24 +189,16 @@ pub fn getrusage(p: &mut Process, who: u64, usage: u64) -> Result<u64, Errno> {
     let (user, sys) = match who as i32 as i64 {
         RUSAGE_SELF => process_cpu_time(p),
         RUSAGE_THREAD => crate::sched::cpu_time(crate::sched::current()),
-        // 子の分はまだ数えていない
-        _ => (0, 0),
+        _ => crate::process::PROCESSES.children_cpu_time(p.tgid),
     };
     p.mem
         .copy_to_user(VirtAddr(usage), &super::rusage_bytes(user, sys))?;
     Ok(0)
 }
 
-/// プロセス(スレッドのグループ)の CPU 時間:今いるスレッドの和
+/// プロセス(スレッドのグループ)の CPU 時間:今いるスレッドと、終わったスレッドの和
 fn process_cpu_time(p: &Process) -> (u64, u64) {
-    let mut threads = crate::process::PROCESSES.threads_of(p.tgid);
-    if threads.is_empty() {
-        threads.push(crate::sched::current());
-    }
-    threads
-        .iter()
-        .map(|&t| crate::sched::cpu_time(t))
-        .fold((0, 0), |(u, s), (a, b)| (u + a, s + b))
+    crate::process::PROCESSES.cpu_time(p.tgid)
 }
 
 /// prctl(option, arg2, ...):今は PR_SET_NAME(プロセスの名前を変える。/proc の Name に出る)だけ。

@@ -618,6 +618,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("devrandom", &[]),
     ("mremap", &[]),
     ("cputime", &[]),
+    ("childtime", &[]),
     ("jitcache", &[]),
     ("realloc", &[]),
     ("busybox", &["echo", "hello", "world"]),

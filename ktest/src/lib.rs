@@ -345,6 +345,15 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn time_reports_the_cpu_time_of_a_command_and_its_children() {
+            // BusyBox の time は wait4 の rusage を読む。子の sh が回った時間がユーザー時間に出る
+            let script = b"time -p sh -c 'i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done' 2> /tmp/t
+                set -- $(grep '^user' /tmp/t); test \"$2\" != 0.00";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn rm_rf_removes_a_directory_with_many_files() {
             // rm は少しずつ読みながら消す。300 項目でも残さない
             let script = b"mkdir /tmp/many; cd /tmp/many

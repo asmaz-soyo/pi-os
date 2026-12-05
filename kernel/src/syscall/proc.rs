@@ -226,8 +226,14 @@ pub fn execve(p: &mut Process, path: u64, argv: u64, envp: u64) -> Action {
 
 const WNOHANG: u64 = 1;
 
-/// wait4(pid, status, options, rusage)
-pub fn wait4(p: &mut Process, pid: i64, status: u64, options: u64) -> Result<u64, Errno> {
+/// wait4(pid, status, options, rusage):`rusage` には回収した子(と子孫)の CPU 時間を書く
+pub fn wait4(
+    p: &mut Process,
+    pid: i64,
+    status: u64,
+    options: u64,
+    rusage: u64,
+) -> Result<u64, Errno> {
     let filter = if pid > 0 { Some(pid as u32) } else { None };
     let found = if options & WNOHANG != 0 {
         PROCESSES.wait_child(p.process_id(), filter)?
@@ -240,12 +246,16 @@ pub fn wait4(p: &mut Process, pid: i64, status: u64, options: u64) -> Result<u64
             || PROCESSES.wait_child(me, filter).transpose(),
         )??)
     };
-    let Some((child, st)) = found else {
+    let Some((child, st, (user, sys))) = found else {
         return Ok(0);
     };
     if status != 0 {
         p.mem
             .copy_to_user(VirtAddr(status), &st.wait_status().to_le_bytes())?;
+    }
+    if rusage != 0 {
+        p.mem
+            .copy_to_user(VirtAddr(rusage), &super::rusage_bytes(user, sys))?;
     }
     Ok(child as u64)
 }

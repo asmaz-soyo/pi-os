@@ -325,6 +325,24 @@ pub struct ProcessTable {
     masks: SpinLock<BTreeMap<Pid, u64>>,
     /// 終わったプロセス:番号 → (親の番号, 終わり方)
     zombies: SpinLock<BTreeMap<Pid, (Pid, ExitStatus)>>,
+    /// プロセス(tgid)ごとの、もういない CPU 時間(終わったスレッドの分と、回収した子の分)
+    usage: SpinLock<BTreeMap<Pid, Usage>>,
+}
+
+/// CPU 時間の (ユーザー, カーネル)(ナノ秒)
+pub type CpuTimes = (u64, u64);
+
+fn add(a: CpuTimes, b: CpuTimes) -> CpuTimes {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+/// プロセスの、もう動いていないスレッドの CPU 時間
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    /// 終わったスレッドの分
+    exited: CpuTimes,
+    /// wait4 で回収した子(とその子孫)の分
+    children: CpuTimes,
 }
 
 impl ProcessTable {
@@ -336,7 +354,31 @@ impl ProcessTable {
             signals: SpinLock::new(BTreeMap::new()),
             masks: SpinLock::new(BTreeMap::new()),
             zombies: SpinLock::new(BTreeMap::new()),
+            usage: SpinLock::new(BTreeMap::new()),
         }
+    }
+
+    /// 終わったスレッドの CPU 時間を、そのプロセス(`tgid`)に残す
+    pub fn add_thread_time(&self, tgid: Pid, t: CpuTimes) {
+        let mut usage = self.usage.lock();
+        let u = usage.entry(tgid).or_default();
+        u.exited = add(u.exited, t);
+    }
+
+    /// プロセスの CPU 時間:今いるスレッドと、終わったスレッドの和(getrusage の RUSAGE_SELF)
+    pub fn cpu_time(&self, tgid: Pid) -> CpuTimes {
+        let live = self
+            .threads_of(tgid)
+            .into_iter()
+            .map(crate::sched::cpu_time)
+            .fold((0, 0), add);
+        let exited = self.usage.lock().get(&tgid).map_or((0, 0), |u| u.exited);
+        add(live, exited)
+    }
+
+    /// 回収した子の CPU 時間の和(RUSAGE_CHILDREN)
+    pub fn children_cpu_time(&self, tgid: Pid) -> CpuTimes {
+        self.usage.lock().get(&tgid).map_or((0, 0), |u| u.children)
     }
 
     pub fn insert(&self, pid: Pid, mut p: Process) {
@@ -580,6 +622,8 @@ impl ProcessTable {
     }
 
     pub fn exit(&self, pid: Pid, status: ExitStatus) {
+        let tgid_of = self.info.lock().get(&pid).map_or(pid, |i| i.tgid);
+        self.add_thread_time(tgid_of, crate::sched::cpu_time(pid));
         let info = self.info.lock().remove(&pid);
         self.signals.lock().remove(&pid);
         self.masks.lock().remove(&pid);
@@ -643,18 +687,30 @@ impl ProcessTable {
         &self,
         ppid: Pid,
         pid: Option<Pid>,
-    ) -> Result<Option<(Pid, ExitStatus)>, crate::Errno> {
+    ) -> Result<Option<(Pid, ExitStatus, CpuTimes)>, crate::Errno> {
         let matches = |child: Pid| pid.is_none_or(|p| p == child);
-        {
+        let found = {
             let mut zombies = self.zombies.lock();
             let found = zombies
                 .iter()
                 .find(|(child, (parent, _))| *parent == ppid && matches(**child))
                 .map(|(child, _)| *child);
-            if let Some(child) = found {
-                let (_, status) = zombies.remove(&child).expect("found above");
-                return Ok(Some((child, status)));
-            }
+            found.map(|child| (child, zombies.remove(&child).expect("found above").1))
+        };
+        if let Some((child, status)) = found {
+            // 子の時間(子自身と、子が回収した子孫)を親の「子の合計」に移す。
+            // exit_group のあとまだ終わっていないスレッドの分も入れる
+            let live = self
+                .threads_of(child)
+                .into_iter()
+                .map(crate::sched::cpu_time)
+                .fold((0, 0), add);
+            let mut usage = self.usage.lock();
+            let u = usage.remove(&child).unwrap_or_default();
+            let total = add(live, add(u.exited, u.children));
+            let parent = usage.entry(ppid).or_default();
+            parent.children = add(parent.children, total);
+            return Ok(Some((child, status, total)));
         }
         // 子はシステムコールの途中で表(live)の外にいることがあるので、取り出している間も
         // 残る info(番号 → 親)で調べる
@@ -749,7 +805,7 @@ mod tests {
         table.exit(2, ExitStatus::Code(3));
         assert_eq!(
             table.wait_child(1, None),
-            Ok(Some((2, ExitStatus::Code(3))))
+            Ok(Some((2, ExitStatus::Code(3), (0, 0))))
         );
         assert_eq!(table.wait_child(1, None), Err(crate::Errno::ECHILD));
     }
