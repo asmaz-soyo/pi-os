@@ -26,6 +26,7 @@ pub mod percpu;
 pub mod power;
 pub mod process;
 pub mod pty;
+pub mod random;
 pub mod rlimit;
 pub mod sched;
 pub mod signal;

@@ -11,6 +11,7 @@ kernel = { path = "../kernel", default-features = false }
 arch-aarch64 = { path = "../arch/aarch64" }
 userland = { path = "../user" }
 virtio-blk = { path = "../drivers/virtio-blk" }
+virtio-rng = { path = "../drivers/virtio-rng" }
 virtio-net = { path = "../drivers/virtio-net", optional = true }
 devicetree = { path = "../drivers/devicetree" }
 spin = { version = "0.9", default-features = false, features = ["once"] }

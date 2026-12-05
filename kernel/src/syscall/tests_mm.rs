@@ -309,6 +309,36 @@ fn getrandom_fills_the_buffer() {
 }
 
 #[test]
+fn getrandom_gives_large_requests_whole_and_never_repeats() {
+    let (mut p, _) = process();
+    // Linux は /dev/urandom と同じ乱数を、一度に 32MiB 近くまで返す
+    assert_eq!(
+        call(&mut p, nr::GETRANDOM, [SCRATCH, 1000, 0, 0, 0, 0]),
+        1000
+    );
+    let first = get(&mut p, SCRATCH, 1000);
+    assert_eq!(
+        call(&mut p, nr::GETRANDOM, [SCRATCH, 1000, 0, 0, 0, 0]),
+        1000
+    );
+    assert_ne!(get(&mut p, SCRATCH, 1000), first);
+}
+
+#[test]
+fn dev_hwrng_reads_the_hardware_source_raw() {
+    fn fake(buf: &mut [u8]) -> usize {
+        buf.fill(0x5a);
+        buf.len()
+    }
+    crate::random::register_source("fake-rng", fake);
+    let (mut p, _) = process();
+    let fd = super::tests::open(&mut p, b"/dev/hwrng", 0);
+    assert!((fd as i64) >= 0, "{}", fd as i64);
+    assert_eq!(call(&mut p, nr::READ, [fd, SCRATCH, 8, 0, 0, 0]), 8);
+    assert_eq!(get(&mut p, SCRATCH, 8), [0x5a; 8]);
+}
+
+#[test]
 fn uname_names_the_system() {
     let (mut p, _) = process();
     assert_eq!(call(&mut p, nr::UNAME, [SCRATCH, 0, 0, 0, 0, 0]), 0);

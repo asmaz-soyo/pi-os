@@ -171,6 +171,11 @@ pub fn init<B: Board>(dtb: usize) {
         );
     }
     probe_virtio::<B>();
+    // 乱数の種をどこからもらったか(BSP の init_devices で登録したものは、コンソールの前なのでここで出す)
+    match kernel::random::SOURCE.name() {
+        Some(name) => kernel::println!("random: seeded from {name}"),
+        None => kernel::println!("random: no hardware source, seeded from the clock"),
+    }
     // 5. スケジューラ(ここまでの起動処理がタスク 0 になる)
     init_scheduler();
     // 6. タイマ割り込み
@@ -329,6 +334,7 @@ fn init_scheduler() {
 /// virtio-mmio の枠を調べ、デバイスの種類ごとにドライバを付ける。
 /// - virtio-blk(2):`vda`、`vdb`、… としてブロック層に登録する
 /// - virtio-net(1):`eth0`、`eth1`、… としてネットワークデバイスに登録する
+/// - virtio-rng(4):乱数の種(kernel::random の乱数源)にする
 fn probe_virtio<B: Board>() {
     use hal::mmio::Mmio;
     // virtio-mmio の枠は、デバイスツリーの `compatible = "virtio,mmio"` のノード。アドレスの順に
@@ -354,6 +360,7 @@ fn probe_virtio<B: Board>() {
         }
         match regs.read(virtio_blk::DEVICE_ID) {
             2 if probe_blk(pa, next_disk) => next_disk += 1,
+            4 => probe_rng(pa),
             #[cfg(feature = "net")]
             1 => net::probe::<B>(pa, irq),
             _ => {} // 空の枠(0)やまだ知らないデバイス
@@ -389,6 +396,33 @@ fn probe_blk(pa: usize, letter: u8) -> bool {
     let cached = kernel::block::cache::CachedDevice::write_back(alloc::boxed::Box::new(dev), 256);
     kernel::block::register(&name, kernel::block::shared(alloc::boxed::Box::new(cached)));
     true
+}
+
+/// virtio-rng(乱数源。最初に見つけた 1 つだけを使う)
+static VIRTIO_RNG: spin::Once<
+    kernel::sync::SpinLock<virtio_rng::VirtioRng<hal::mmio::MmioRegion>>,
+> = spin::Once::new();
+
+fn probe_rng(pa: usize) {
+    if VIRTIO_RNG.is_completed() {
+        return;
+    }
+    let Ok(dma) = kernel::mm::alloc_frames(1) else {
+        return;
+    };
+    // SAFETY: pa は virtio-mmio の枠で、デバイスの範囲としてマップ済み
+    let regs = unsafe { hal::mmio::MmioRegion::new(device_va(pa)) };
+    // SAFETY: dma は割り当てたばかりのフレームで、このドライバだけが使う
+    let Some(dev) =
+        (unsafe { virtio_rng::VirtioRng::new(regs, phys_to_virt(dma).0 as *mut u8, dma.0) })
+    else {
+        let _ = kernel::mm::release_frame(dma);
+        return;
+    };
+    VIRTIO_RNG.call_once(|| kernel::sync::SpinLock::new(dev));
+    kernel::random::register_source("virtio-rng", |buf| {
+        VIRTIO_RNG.get().map_or(0, |d| d.lock().read(buf))
+    });
 }
 
 /// カーネルのページテーブルの物理アドレス(ほかのコアも同じものを使う)

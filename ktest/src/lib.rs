@@ -324,6 +324,18 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn dev_hwrng_gives_different_bytes_each_time() {
+            // ハードウェアの乱数源(virtio-rng か BCM2835 の RNG)の生のバイト
+            let script = b"test -c /dev/hwrng || exit 3
+                hex() { hexdump -n 16 -v -e '1/1 \"%02x\"' $1; }
+                a=$(hex /dev/hwrng); b=$(hex /dev/hwrng)
+                test ${#a} -eq 32 -a \"$a\" != \"$b\" || exit 4
+                test ${#a} -eq 32 && test \"$(hex /dev/urandom)\" != \"$(hex /dev/urandom)\"";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn date_sets_the_realtime_clock() {
             // date -s は clock_settime を呼ぶ。2001-09-09 01:46:40 UTC(1000000000 秒)に合わせ、
             // 時計がそこから進むことを見て、元の時刻に戻す

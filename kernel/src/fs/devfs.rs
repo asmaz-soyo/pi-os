@@ -240,14 +240,32 @@ impl File for StreamFile {
         if self.zero {
             buf.fill(0);
         } else {
-            // getrandom と同じ乱数(xorshift。暗号には弱い:ハードウェアの乱数源はまだない)
-            crate::syscall::fill_random(buf);
+            // getrandom と同じ乱数(ハードウェアの乱数源を種にした ChaCha20)
+            crate::random::fill(buf);
         }
         Ok(buf.len())
     }
 
     fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, Errno> {
         Ok(buf.len())
+    }
+}
+
+/// `/dev/hwrng`:ハードウェアの乱数源の生のバイト(Linux と同じ名前)。乱数源が無いボードには無い
+struct HwRng;
+
+impl File for HwRng {
+    fn stat(&self) -> Stat {
+        Stat {
+            kind: FileKind::CharDevice,
+            mode: 0o600,
+            ino: 0x1_0005,
+            ..Default::default()
+        }
+    }
+
+    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        crate::random::SOURCE.read_raw(buf)
     }
 }
 
@@ -324,6 +342,7 @@ impl FileSystem for Devfs {
                 zero: false,
                 ino: 0x1_0004,
             })),
+            "/hwrng" if crate::random::SOURCE.name().is_some() => Ok(Arc::new(HwRng)),
             "/gpio" => Ok(Arc::new(DevDir)),
             other if other.starts_with("/gpio/") => {
                 let line: usize = other[6..].parse().map_err(|_| Errno::ENOENT)?;
@@ -361,6 +380,13 @@ impl FileSystem for Devfs {
             ino: 0x1_0001,
         })
         .collect();
+        if crate::random::SOURCE.name().is_some() {
+            entries.push(DirEntry {
+                name: alloc::string::String::from("hwrng"),
+                kind: FileKind::CharDevice,
+                ino: 0x1_0005,
+            });
+        }
         for name in crate::block::names() {
             entries.push(DirEntry {
                 name,

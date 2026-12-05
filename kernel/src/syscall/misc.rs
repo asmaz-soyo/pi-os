@@ -2,8 +2,6 @@
 
 use crate::Errno;
 use crate::process::Process;
-use crate::sync::SpinLock;
-use alloc::vec;
 use hal::addr::VirtAddr;
 
 const CLOCK_REALTIME: u64 = 0;
@@ -335,38 +333,26 @@ pub fn uname(p: &mut Process, buf: u64) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// 乱数の状態(xorshift64*)。暗号には使えない。ハードウェアの乱数源はフェーズ2以降
-static RNG: SpinLock<u64> = SpinLock::new(0);
-
-fn next_random() -> u64 {
-    let mut s = RNG.lock();
-    if *s == 0 {
-        *s = crate::time::now_ns() ^ 0x9e37_79b9_7f4a_7c15;
-    }
-    *s ^= *s >> 12;
-    *s ^= *s << 25;
-    *s ^= *s >> 27;
-    s.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
-
-/// getrandom(buf, len, flags)
+/// getrandom(buf, len, flags):乱数(kernel::random の ChaCha20)で埋める。flags(GRND_RANDOM、
+/// GRND_NONBLOCK)は見ない(種は起動時にもらっているので、待つことはない)。
+/// Linux と同じく、一度に返すのは 32MiB - 1 バイトまで。大きな要求は 4KiB ずつ写す
 pub fn getrandom(p: &mut Process, buf: u64, len: u64) -> Result<u64, Errno> {
-    let len = len.min(256) as usize;
-    let mut b = vec![0u8; len];
-    for chunk in b.chunks_mut(8) {
-        let r = next_random().to_le_bytes();
-        chunk.copy_from_slice(&r[..chunk.len()]);
+    const MAX: u64 = (1 << 25) - 1;
+    let len = len.min(MAX);
+    let mut chunk = [0u8; 4096];
+    let mut done = 0;
+    while done < len {
+        let n = ((len - done) as usize).min(chunk.len());
+        crate::random::fill(&mut chunk[..n]);
+        p.mem.copy_to_user(VirtAddr(buf + done), &chunk[..n])?;
+        done += n as u64;
     }
-    p.mem.copy_to_user(VirtAddr(buf), &b)?;
-    Ok(len as u64)
+    Ok(len)
 }
 
 /// カーネルの中で使う乱数(execve の AT_RANDOM など)。
 pub fn fill_random(buf: &mut [u8]) {
-    for chunk in buf.chunks_mut(8) {
-        let r = next_random().to_le_bytes();
-        chunk.copy_from_slice(&r[..chunk.len()]);
-    }
+    crate::random::fill(buf);
 }
 
 /// prlimit64(pid, resource, new, old):資源の上限を読み(old が 0 でなければ)、変える(new が 0 で

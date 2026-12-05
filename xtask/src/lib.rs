@@ -157,6 +157,9 @@ impl Bsp {
                 "user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat".to_string(),
                 "-device".to_string(),
                 "virtio-net-device,netdev=net0".to_string(),
+                // virtio-rng:ホストの乱数(/dev/urandom)を乱数の種にする
+                "-device".to_string(),
+                "virtio-rng-device".to_string(),
             ]);
         }
         args

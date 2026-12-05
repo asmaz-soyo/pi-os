@@ -53,6 +53,7 @@ pub const STATUS_FEATURES_OK: u32 = 8;
 pub const MAGIC_VALUE: u32 = 0x7472_6976;
 pub const DEVICE_NET: u32 = 1;
 pub const DEVICE_BLOCK: u32 = 2;
+pub const DEVICE_RNG: u32 = 4;
 
 /// 記述子のフラグ:鎖が続く、デバイスが書く
 pub const DESC_NEXT: u16 = 1;

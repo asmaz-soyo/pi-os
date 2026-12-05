@@ -19,6 +19,8 @@ use pl011::Pl011;
 const UART_PHYS: usize = 0x3F20_1000;
 /// UART のクロック。ファームウェアの既定値(config.txt の init_uart_clock)
 const UART_CLOCK_HZ: u32 = 48_000_000;
+/// ハードウェアの乱数(RNG)
+const RNG_PHYS: usize = 0x3F10_4000;
 /// 電源管理ブロック(PM)。ウォッチドッグで再起動する
 const PM_PHYS: usize = 0x3F10_0000;
 /// BCM2836 のローカルペリフェラル(コアごとの割り込みの振り分け)
@@ -30,6 +32,8 @@ static UART: SpinLock<Pl011<MmioRegion>> =
 static INTC: SpinLock<LocalIntc<MmioRegion>> = SpinLock::new(LocalIntc::new(unsafe {
     MmioRegion::new(device_va(LOCAL_INTC_PHYS))
 }));
+// SAFETY: RNG のレジスタ。この static 以外から触らない
+static RNG: SpinLock<MmioRegion> = SpinLock::new(unsafe { MmioRegion::new(device_va(RNG_PHYS)) });
 /// メールボックスを立てるだけの窓口。割り込みのハンドラからも使うので、`INTC` のロックとは別
 // SAFETY: 同じローカルペリフェラルだが、こちらはメールボックスを立てるレジスタだけを触る
 static MAILBOX_REGS: SpinLock<MmioRegion> =
@@ -71,6 +75,10 @@ impl boot::Board for Board {
 
     fn init_devices() {
         UART.lock().init(UART_CLOCK_HZ, 115_200);
+        bcm2835_rng::init(&mut *RNG.lock());
+        kernel::random::register_source("bcm2835-rng", |buf| {
+            bcm2835_rng::fill(&mut *RNG.lock_irqsave(), buf)
+        });
     }
 
     /// メールボックス 0(要因のビット 4)

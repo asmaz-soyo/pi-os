@@ -1,5 +1,6 @@
 devicetree: 62 nodes, RAM 0x40000000..0x48000000 (128 MiB)
 virtio-blk: /dev/vda, 595968 sectors
+random: seeded from virtio-rng
 smp: 4 cpus online
 Pi-OS booting on qemu-virt
 Hello from Pi-OS

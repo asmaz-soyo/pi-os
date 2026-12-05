@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcm2835-rng"
+version = "0.1.0"
+dependencies = [
+ "hal",
+]
+
+[[package]]
 name = "bcm2836-local-intc"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +49,7 @@ dependencies = [
  "userland",
  "virtio-blk",
  "virtio-net",
+ "virtio-rng",
 ]
 
 [[package]]
@@ -64,6 +72,7 @@ version = "0.1.0"
 dependencies = [
  "arch-aarch64",
  "bcm2835-pm",
+ "bcm2835-rng",
  "bcm2836-local-intc",
  "boot",
  "hal",
@@ -301,6 +310,14 @@ dependencies = [
 
 [[package]]
 name = "virtio-net"
+version = "0.1.0"
+dependencies = [
+ "hal",
+ "virtio-mmio",
+]
+
+[[package]]
+name = "virtio-rng"
 version = "0.1.0"
 dependencies = [
  "hal",

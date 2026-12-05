@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["hal", "kernel", "drivers/pl011", "drivers/gicv2", "drivers/bcm2836-local-intc", "drivers/virtio-mmio", "drivers/virtio-blk", "drivers/virtio-net", "drivers/pl061", "drivers/bcm2835-pm", "drivers/devicetree", "xtask", "arch/aarch64", "user", "boot", "ktest", "bsp/qemu-virt", "bsp/raspi3", "tools/fatimg", "user/rust/svcman", "user/rust/rthreads"]
+members = ["hal", "kernel", "drivers/pl011", "drivers/gicv2", "drivers/bcm2836-local-intc", "drivers/virtio-mmio", "drivers/virtio-blk", "drivers/virtio-net", "drivers/virtio-rng", "drivers/pl061", "drivers/bcm2835-pm", "drivers/bcm2835-rng", "drivers/devicetree", "xtask", "arch/aarch64", "user", "boot", "ktest", "bsp/qemu-virt", "bsp/raspi3", "tools/fatimg", "user/rust/svcman", "user/rust/rthreads"]
 default-members = [
     "hal",
     "kernel",
@@ -10,8 +10,10 @@ default-members = [
     "drivers/virtio-mmio",
     "drivers/virtio-blk",
     "drivers/virtio-net",
+    "drivers/virtio-rng",
     "drivers/pl061",
     "drivers/bcm2835-pm",
+    "drivers/bcm2835-rng",
     "drivers/devicetree",
     "xtask",
     "tools/fatimg",

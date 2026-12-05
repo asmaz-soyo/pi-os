@@ -1,3 +1,4 @@
+random: seeded from bcm2835-rng
 smp: 4 cpus online
 Pi-OS booting on raspi3
 Hello from Pi-OS
