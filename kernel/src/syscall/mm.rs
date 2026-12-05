@@ -140,11 +140,8 @@ pub fn mprotect(p: &mut Process, addr: u64, len: u64, prot: u64) -> Result<u64, 
     }
     match flags_of(prot) {
         Some(flags) => p.mem.protect(VirtAddr(addr), len, flags)?,
-        None => {
-            // 読めない・書けないページ(中身は捨てる)。予約として残す
-            p.mem.unmap(VirtAddr(addr), len);
-            p.mem.reserve(VirtAddr(addr), len);
-        }
+        // 読めない・書けないページ。中身は残す(戻せばまた読める。Linux と同じ)
+        None => p.mem.protect_none(VirtAddr(addr), len)?,
     }
     Ok(0)
 }

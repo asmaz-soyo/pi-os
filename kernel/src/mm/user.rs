@@ -135,7 +135,12 @@ impl UserMemory {
     }
 
     pub fn protect(&mut self, va: VirtAddr, len: u64, flags: MapFlags) -> Result<(), Errno> {
-        self.inner.lock().protect(va, len, flags)
+        self.inner.lock().protect(va, len, Some(flags))
+    }
+
+    /// `va` から `len` バイトを触れなくする(PROT_NONE)。フレームと中身はそのまま
+    pub fn protect_none(&mut self, va: VirtAddr, len: u64) -> Result<(), Errno> {
+        self.inner.lock().protect(va, len, None)
     }
 
     /// PROT_NONE で予約する(mprotect で使えるようになる)
@@ -239,6 +244,14 @@ impl UserMemory {
     }
 }
 
+/// PROT_NONE のページの権限:ユーザーからは読むことも書くこともできない
+const NO_ACCESS: MapFlags = MapFlags {
+    write: false,
+    exec: false,
+    user: false,
+    device: false,
+};
+
 /// 共有のマップの中身と、範囲の先頭のページがその何ページ目か
 type Backing = Option<(Arc<dyn SharedPages>, u64)>;
 
@@ -323,7 +336,7 @@ impl Areas {
 
     /// `start..end` の権限を `flags` に変える。共有のマップの範囲は、中身をそのままにする。
     /// 範囲のない所は、権限 `flags` の名前のない範囲にする
-    fn set_flags(&mut self, start: u64, end: u64, flags: MapFlags) {
+    fn set_flags(&mut self, start: u64, end: u64, flags: Option<MapFlags>) {
         let pieces: Vec<(u64, Area)> = self
             .0
             .range(..end)
@@ -338,10 +351,10 @@ impl Areas {
                 .map(|(obj, first)| (obj, first + (from - s) / PAGE_SIZE));
             covered.push((from, to, shared));
         }
-        self.insert(start, end, Some(flags));
+        self.insert(start, end, flags);
         for (from, to, shared) in covered {
             if shared.is_some() {
-                self.insert_backed(from, to, Some(flags), shared);
+                self.insert_backed(from, to, flags, shared);
             }
         }
     }
@@ -373,7 +386,8 @@ impl Space {
         if end > USER_END || end < start {
             return Err(Errno::EINVAL);
         }
-        self.areas.insert(start, end, Some(flags));
+        // ユーザーから触れない権限(PROT_NONE のページを mremap で動かしたとき)は、予約にする
+        self.areas.insert(start, end, flags.user.then_some(flags));
         Ok(())
     }
 
@@ -521,7 +535,7 @@ impl Space {
 
     /// `va` から `len` バイトのページの属性を変える。マップ済みのページは中身をそのままに、
     /// 予約しただけのページは 0 のページを用意する。どちらでもないページがあれば ENOMEM(Linux と同じ)
-    pub fn protect(&mut self, va: VirtAddr, len: u64, flags: MapFlags) -> Result<(), Errno> {
+    fn protect(&mut self, va: VirtAddr, len: u64, flags: Option<MapFlags>) -> Result<(), Errno> {
         let start = va.align_down();
         let end = (va + len).align_up();
         // マップしたページか、予約・触ったら用意する範囲でなければ ENOMEM(Linux と同じ)
@@ -538,6 +552,15 @@ impl Space {
         let mapped: Vec<u64> = self.pages.range(start.0..end.0).copied().collect();
         for page in mapped {
             let page = VirtAddr(page);
+            let Some(flags) = flags else {
+                // PROT_NONE:フレームは残し、ユーザーから触れない権限でマップし直す。
+                // コピーオンライトの印も外す(書き込みのフォールトで書けるようにしないため。
+                // 戻すときに、まだ共有していればまたコピーオンライトにする)
+                let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
+                self.remap(page, frame, NO_ACCESS)?;
+                self.cow.remove(&page.0);
+                continue;
+            };
             {
                 let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
                 // 共有しているフレームを書けるようにするなら、コピーオンライトのままにする
@@ -585,9 +608,11 @@ impl Space {
             self.pages.remove(&page);
             self.space.unmap_page(va);
             self.phys.release_frame(frame);
-            // 共有のマップは、このアドレス空間から外すだけ(触り直すと中身から同じフレーム)
+            // 共有のマップは、このアドレス空間から外すだけ(触り直すと中身から同じフレーム)。
+            // 触れなくしてあったページ(PROT_NONE)は、触れないまま
             if !self.areas.is_shared(page) {
-                self.areas.insert(page, page + PAGE_SIZE, Some(logical));
+                let logical = logical.user.then_some(logical);
+                self.areas.insert(page, page + PAGE_SIZE, logical);
             }
         }
         if hole { Err(Errno::ENOMEM) } else { Ok(()) }
@@ -1436,5 +1461,48 @@ pub(crate) mod tests {
             .map_shared(A, PAGE_SIZE, MapFlags::USER_RW, obj, 4)
             .unwrap();
         assert_eq!(read(&mut other, A, 5), b"page4");
+    }
+
+    #[test]
+    fn prot_none_hides_the_pages_but_keeps_their_contents() {
+        // mprotect(PROT_NONE) は触れなくするだけ。読み書きできるように戻すと、中身はそのまま
+        // (GC がヒープの一部を一時的に隠す、ガードのページにする、などで使う)
+        let (mut mem, phys) = memory();
+        mem.map_zeroed(A, 2 * PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        mem.copy_to_user(A, b"keep").unwrap();
+        mem.protect_none(A, 2 * PAGE_SIZE).unwrap();
+        assert_eq!(phys.live_frames(), 2, "フレームは返さない");
+        assert!(!mem.page_fault(A, false), "ユーザーが触ると誤り(SIGSEGV)");
+        assert!(!mem.write_fault(A));
+        let mut b = [0u8; 4];
+        assert_eq!(
+            mem.copy_from_user(A, &mut b),
+            Err(Errno::EFAULT),
+            "カーネルからも読めない"
+        );
+        mem.protect(A, 2 * PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        assert_eq!(read(&mut mem, A, 4), b"keep");
+    }
+
+    #[test]
+    fn a_copy_on_write_page_hidden_with_prot_none_is_not_made_writable_by_a_write() {
+        // fork のあとに PROT_NONE にしたページへ書いても、コピーオンライトで書けるようにはしない
+        let (mut parent, _child, _) = forked();
+        parent.protect_none(A, PAGE_SIZE).unwrap();
+        assert!(!parent.write_fault(A));
+        parent.protect(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        assert_eq!(read(&mut parent, A, 6), b"parent");
+    }
+
+    #[test]
+    fn discarding_a_hidden_page_leaves_it_hidden() {
+        let (mut mem, _) = memory();
+        mem.map_zeroed(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        mem.protect_none(A, PAGE_SIZE).unwrap();
+        mem.discard(A, PAGE_SIZE).unwrap();
+        assert!(
+            !mem.page_fault(A, false),
+            "隠したまま(触れるページを用意しない)"
+        );
     }
 }
