@@ -62,6 +62,37 @@ impl<T> PerCpu<T> {
     }
 }
 
+/// コアごとの数(ロックの数、割り込みの深さ)。今のコアの数を増やし、減らし、読む
+pub struct CpuCount(PerCpu<core::sync::atomic::AtomicUsize>);
+
+impl CpuCount {
+    pub const fn new() -> Self {
+        Self(PerCpu::new(
+            [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CPUS],
+        ))
+    }
+
+    /// 今のコアの数に `delta`(+1 か -1)を足す
+    pub fn add(&self, delta: isize) {
+        let c = self.0.get();
+        if delta >= 0 {
+            c.fetch_add(delta as usize, Ordering::SeqCst);
+        } else {
+            c.fetch_sub(delta.unsigned_abs(), Ordering::SeqCst);
+        }
+    }
+
+    pub fn get(&self) -> usize {
+        self.0.get().load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CpuCount {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 起きているコアの集まり(ビット)
 pub struct Online(AtomicU32);
 
@@ -108,6 +139,23 @@ mod tests {
         assert_eq!(COUNT.of(0).load(Ordering::Relaxed), 1);
         assert_eq!(COUNT.of(1).load(Ordering::Relaxed), 0);
         assert_eq!(cpu_id(), 0);
+    }
+
+    #[test]
+    fn a_cpu_count_is_kept_per_cpu() {
+        // ロックの数や割り込みの深さ:コア 1 で増やしても、コア 0 の数は変わらない
+        static N: CpuCount = CpuCount::new();
+        set_test_cpu(1);
+        N.add(1);
+        N.add(1);
+        N.add(-1);
+        assert_eq!(N.get(), 1);
+        set_test_cpu(0);
+        assert_eq!(N.get(), 0);
+        set_test_cpu(1);
+        N.add(-1);
+        assert_eq!(N.get(), 0);
+        set_test_cpu(0);
     }
 
     #[test]

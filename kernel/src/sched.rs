@@ -505,16 +505,23 @@ pub fn exit_current() -> ! {
     unreachable!("a dead task was scheduled again");
 }
 
-static RESCHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 切り替えが必要という印(コアごと)
+static RESCHED: crate::percpu::PerCpu<core::sync::atomic::AtomicBool> = crate::percpu::PerCpu::new(
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS],
+);
 
-/// 切り替えが必要という印を付ける(タイマ割り込みから)。
+/// 今のコアに、切り替えが必要という印を付ける(タイマ割り込みから)。
 pub fn request_resched() {
-    RESCHED.store(true, core::sync::atomic::Ordering::Relaxed);
+    RESCHED
+        .get()
+        .store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// 印を見て消す。
+/// 今のコアの印を見て消す。
 pub fn take_resched() -> bool {
-    RESCHED.swap(false, core::sync::atomic::Ordering::Relaxed)
+    RESCHED
+        .get()
+        .swap(false, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// タスクが生きているか(終わっていないか)。

@@ -6,10 +6,9 @@
 
 use core::ops::{Deref, DerefMut};
 
-/// 今持っているロックの数。今は 1 つのコアだけが動くので、カーネル全体で 1 つ
-/// (コアを増やすときは、コアごとに持つ)
+/// 今持っているロックの数(コアごと:ほかのコアがロックを持っていても、このコアは切り替えてよい)
 #[cfg(not(test))]
-static PREEMPT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PREEMPT: crate::percpu::CpuCount = crate::percpu::CpuCount::new();
 
 #[cfg(test)]
 std::thread_local! {
@@ -19,11 +18,15 @@ std::thread_local! {
 
 #[cfg(not(test))]
 fn preempt_add(delta: isize) {
-    use core::sync::atomic::Ordering;
     if delta > 0 {
-        PREEMPT.fetch_add(1, Ordering::SeqCst);
+        // 0 から増やすときは、まだ切り替わりうる。「コアの番号を読んだあと、足す前」に
+        // ほかのコアへ移されると、もとのコアの数を足してしまうので、割り込みを止めて足す
+        let flags = irq_save();
+        PREEMPT.add(1);
+        irq_restore(flags);
     } else {
-        PREEMPT.fetch_sub(1, Ordering::SeqCst);
+        // 1 以上の間は切り替わらない(このコアから動かない)
+        PREEMPT.add(-1);
     }
 }
 
@@ -35,7 +38,7 @@ fn preempt_add(delta: isize) {
 /// 今持っているロックの数(0 なら、割り込みで切り替えてよい)
 pub fn preempt_count() -> usize {
     #[cfg(not(test))]
-    return PREEMPT.load(core::sync::atomic::Ordering::SeqCst);
+    return PREEMPT.get();
     #[cfg(test)]
     return PREEMPT.with(|c| c.get());
 }
@@ -61,9 +64,9 @@ pub struct IrqOps {
 #[cfg(not(test))]
 static IRQ_OPS: spin::Once<IrqOps> = spin::Once::new();
 
-/// 割り込みのハンドラを実行中の深さ(今は 1 つのコアだけが動くので、カーネル全体で 1 つ)
+/// 割り込みのハンドラを実行中の深さ(コアごと)
 #[cfg(not(test))]
-static IRQ_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static IRQ_DEPTH: crate::percpu::CpuCount = crate::percpu::CpuCount::new();
 
 #[cfg(not(test))]
 pub fn set_irq_ops(ops: IrqOps) {
@@ -92,18 +95,18 @@ pub fn irqs_enabled() -> bool {
 
 #[cfg(not(test))]
 pub fn irq_enter() {
-    IRQ_DEPTH.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    IRQ_DEPTH.add(1);
 }
 
 #[cfg(not(test))]
 pub fn irq_exit() {
-    IRQ_DEPTH.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    IRQ_DEPTH.add(-1);
 }
 
 /// 割り込みのハンドラを実行中か
 #[cfg(not(test))]
 pub fn in_irq() -> bool {
-    IRQ_DEPTH.load(core::sync::atomic::Ordering::SeqCst) > 0
+    IRQ_DEPTH.get() > 0
 }
 
 /// ホストのテストでの割り込みの状態。テストは並んで走るので、スレッドごとの作り物にする
