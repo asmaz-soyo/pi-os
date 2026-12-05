@@ -6,6 +6,7 @@
 //! そのため、ユーザーが変なポインタを渡しても、カーネルはフォールトせずに `EFAULT` を返せる。
 
 use crate::Errno;
+use crate::mm::shared::SharedPages;
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -91,13 +92,22 @@ impl UserMemory {
     /// (隣とくっつかないよう 1 ページ空ける)へ進める。ほかのコアのスレッドが同時に mmap しても
     /// 同じ場所を渡さないよう、探すのと進めるのを 1 回のロックの中で済ませる
     pub fn take_free_range(&mut self, len: u64) -> u64 {
-        let mut s = self.inner.lock();
-        let mut start = s.mmap_next;
-        while !s.is_free(VirtAddr(start), VirtAddr(start + len)) {
-            start += PAGE_SIZE;
-        }
-        s.mmap_next = start + len + PAGE_SIZE;
-        start
+        self.inner.lock().take_free_range(len)
+    }
+
+    /// 共有のマップ `old..old + old_size` の大きさを `new_size` に変える(mremap)。同じ中身を
+    /// 新しい範囲にマップし直すだけ(フレームは中身が持っているので、写さない)。伸ばせなければ
+    /// `may_move` のとき別の場所へ動かす。戻り値は新しい場所
+    pub fn remap_shared(
+        &mut self,
+        old: VirtAddr,
+        old_size: u64,
+        new_size: u64,
+        may_move: bool,
+    ) -> Result<u64, Errno> {
+        self.inner
+            .lock()
+            .remap_shared(old.0, old_size, new_size, may_move)
     }
 
     /// mremap で、`tail` から `len` バイトがまだ空いていれば、そこを `flags` の「触ったら用意する
@@ -167,6 +177,24 @@ impl UserMemory {
         self.inner.lock().map_lazy(va, len, flags)
     }
 
+    /// `va` から `len` バイトを、共有の中身 `obj` の `first` ページ目からの共有のマップにする
+    /// (MAP_SHARED)。フレームは触ったときに `obj` からもらう
+    pub fn map_shared(
+        &mut self,
+        va: VirtAddr,
+        len: u64,
+        flags: MapFlags,
+        obj: Arc<dyn SharedPages>,
+        first: u64,
+    ) -> Result<(), Errno> {
+        self.inner.lock().map_shared(va, len, flags, obj, first)
+    }
+
+    /// `va` のページが共有のマップか(mremap は共有のマップを動かせない)
+    pub fn is_shared(&self, va: VirtAddr) -> bool {
+        self.inner.lock().areas.is_shared(va.align_down().0)
+    }
+
     /// ユーザーが触って翻訳のフォールトになった(触ったら用意するページなら用意して true)
     pub fn page_fault(&mut self, va: VirtAddr, write: bool) -> bool {
         crate::counters::timed(crate::counters::Event::PageFault, va.0, || {
@@ -211,44 +239,110 @@ impl UserMemory {
     }
 }
 
-/// ページの範囲の表:始まり → (終わり, 権限)。権限が None なら予約しただけ(PROT_NONE)
+/// 共有のマップの中身と、範囲の先頭のページがその何ページ目か
+type Backing = Option<(Arc<dyn SharedPages>, u64)>;
+
+/// ページの範囲:終わり、権限(None なら予約しただけ:PROT_NONE)、共有のマップならその中身
+#[derive(Clone)]
+struct Area {
+    end: u64,
+    flags: Option<MapFlags>,
+    shared: Backing,
+}
+
+/// ページの範囲の表:始まり → 範囲
 #[derive(Default, Clone)]
-struct Areas(alloc::collections::BTreeMap<u64, (u64, Option<MapFlags>)>);
+struct Areas(alloc::collections::BTreeMap<u64, Area>);
 
 impl Areas {
-    /// ページ `page` を含む範囲の権限
-    fn get(&self, page: u64) -> Option<Option<MapFlags>> {
+    /// ページ `page` を含む範囲
+    fn area(&self, page: u64) -> Option<(u64, &Area)> {
         self.0
             .range(..=page)
             .next_back()
-            .filter(|(_, (end, _))| page < *end)
-            .map(|(_, (_, f))| *f)
+            .filter(|(_, a)| page < a.end)
+            .map(|(s, a)| (*s, a))
     }
 
-    /// `start..end` を表から外す(またがる範囲は切る)
+    /// ページ `page` を含む範囲の権限
+    fn get(&self, page: u64) -> Option<Option<MapFlags>> {
+        self.area(page).map(|(_, a)| a.flags)
+    }
+
+    /// ページ `page` が共有のマップなら、その中身と、中身の何ページ目か
+    fn shared(&self, page: u64) -> Option<(Arc<dyn SharedPages>, u64)> {
+        let (start, area) = self.area(page)?;
+        let (obj, first) = area.shared.as_ref()?;
+        Some((obj.clone(), first + (page - start) / PAGE_SIZE))
+    }
+
+    fn is_shared(&self, page: u64) -> bool {
+        self.area(page).is_some_and(|(_, a)| a.shared.is_some())
+    }
+
+    /// `start..end` を表から外す(またがる範囲は切る。切った後ろの方は、共有の中身の
+    /// ページの番号を進める)
     fn remove(&mut self, start: u64, end: u64) {
-        let overlapping: Vec<(u64, (u64, Option<MapFlags>))> = self
+        let overlapping: Vec<(u64, Area)> = self
             .0
             .range(..end)
-            .filter(|(_, (e, _))| *e > start)
-            .map(|(s, v)| (*s, *v))
+            .filter(|(_, a)| a.end > start)
+            .map(|(s, a)| (*s, a.clone()))
             .collect();
-        for (s, (e, f)) in overlapping {
+        for (s, a) in overlapping {
             self.0.remove(&s);
             if s < start {
-                self.0.insert(s, (start, f));
+                self.0.insert(
+                    s,
+                    Area {
+                        end: start,
+                        ..a.clone()
+                    },
+                );
             }
-            if e > end {
-                self.0.insert(end, (e, f));
+            if a.end > end {
+                let shared = a
+                    .shared
+                    .map(|(obj, first)| (obj, first + (end - s) / PAGE_SIZE));
+                self.0.insert(end, Area { shared, ..a });
             }
         }
     }
 
     /// `start..end` を権限 `flags` の範囲にする(前の範囲は上書き)
     fn insert(&mut self, start: u64, end: u64, flags: Option<MapFlags>) {
+        self.insert_backed(start, end, flags, None);
+    }
+
+    fn insert_backed(&mut self, start: u64, end: u64, flags: Option<MapFlags>, shared: Backing) {
         self.remove(start, end);
         if start < end {
-            self.0.insert(start, (end, flags));
+            self.0.insert(start, Area { end, flags, shared });
+        }
+    }
+
+    /// `start..end` の権限を `flags` に変える。共有のマップの範囲は、中身をそのままにする。
+    /// 範囲のない所は、権限 `flags` の名前のない範囲にする
+    fn set_flags(&mut self, start: u64, end: u64, flags: MapFlags) {
+        let pieces: Vec<(u64, Area)> = self
+            .0
+            .range(..end)
+            .filter(|(_, a)| a.end > start)
+            .map(|(s, a)| (*s, a.clone()))
+            .collect();
+        let mut covered: Vec<(u64, u64, Backing)> = Vec::new();
+        for (s, a) in pieces {
+            let (from, to) = (s.max(start), a.end.min(end));
+            let shared = a
+                .shared
+                .map(|(obj, first)| (obj, first + (from - s) / PAGE_SIZE));
+            covered.push((from, to, shared));
+        }
+        self.insert(start, end, Some(flags));
+        for (from, to, shared) in covered {
+            if shared.is_some() {
+                self.insert_backed(from, to, Some(flags), shared);
+            }
         }
     }
 }
@@ -283,12 +377,72 @@ impl Space {
         Ok(())
     }
 
-    /// まだフレームのない、触ったら用意するページ `page` に、0 のフレームを用意してマップする
+    fn take_free_range(&mut self, len: u64) -> u64 {
+        let mut start = self.mmap_next;
+        while !self.is_free(VirtAddr(start), VirtAddr(start + len)) {
+            start += PAGE_SIZE;
+        }
+        self.mmap_next = start + len + PAGE_SIZE;
+        start
+    }
+
+    fn remap_shared(
+        &mut self,
+        old: u64,
+        old_size: u64,
+        new_size: u64,
+        may_move: bool,
+    ) -> Result<u64, Errno> {
+        let (obj, first) = self.areas.shared(old).ok_or(Errno::EFAULT)?;
+        let flags = self.areas.get(old).flatten().ok_or(Errno::EFAULT)?;
+        if new_size <= old_size {
+            self.unmap(VirtAddr(old + new_size), old_size - new_size);
+            return Ok(old);
+        }
+        let tail = old + old_size;
+        if self.is_free(VirtAddr(tail), VirtAddr(old + new_size)) {
+            self.areas
+                .insert_backed(old, old + new_size, Some(flags), Some((obj, first)));
+            self.mmap_next = self.mmap_next.max(old + new_size + PAGE_SIZE);
+            return Ok(old);
+        }
+        if !may_move {
+            return Err(Errno::ENOMEM);
+        }
+        let dest = self.take_free_range(new_size);
+        self.areas
+            .insert_backed(dest, dest + new_size, Some(flags), Some((obj, first)));
+        self.unmap(VirtAddr(old), old_size);
+        Ok(dest)
+    }
+
+    fn map_shared(
+        &mut self,
+        va: VirtAddr,
+        len: u64,
+        flags: MapFlags,
+        obj: Arc<dyn SharedPages>,
+        first: u64,
+    ) -> Result<(), Errno> {
+        let (start, end) = (va.align_down().0, (va + len).align_up().0);
+        if end > USER_END || end < start {
+            return Err(Errno::EINVAL);
+        }
+        self.areas
+            .insert_backed(start, end, Some(flags), Some((obj, first)));
+        Ok(())
+    }
+
+    /// まだフレームのない、触ったら用意するページ `page` にフレームを用意してマップする。
+    /// 共有のマップなら中身からもらい、そうでなければ 0 のフレーム
     fn fault_in(&mut self, page: VirtAddr) -> Result<(), Errno> {
         let Some(Some(flags)) = self.areas.get(page.0) else {
             return Err(Errno::EFAULT);
         };
-        let frame = self.phys.alloc_frame().ok_or(Errno::ENOMEM)?;
+        let frame = match self.areas.shared(page.0) {
+            Some((obj, index)) => obj.frame(index)?,
+            None => self.phys.alloc_frame().ok_or(Errno::ENOMEM)?,
+        };
         if self.space.map_page(page, frame, flags).is_err() {
             self.phys.release_frame(frame);
             return Err(Errno::ENOMEM);
@@ -378,8 +532,9 @@ impl Space {
             }
             page = page + PAGE_SIZE;
         }
-        // まだフレームのない所は、権限を変えた「触ったら用意する範囲」にする(フレームは要らない)
-        self.areas.insert(start.0, end.0, Some(flags));
+        // まだフレームのない所は、権限を変えた「触ったら用意する範囲」にする(フレームは要らない)。
+        // 共有のマップの範囲は、中身をそのままに権限だけ変える
+        self.areas.set_flags(start.0, end.0, flags);
         let mapped: Vec<u64> = self.pages.range(start.0..end.0).copied().collect();
         for page in mapped {
             let page = VirtAddr(page);
@@ -387,7 +542,9 @@ impl Space {
                 let (frame, _) = self.space.translate(page).ok_or(Errno::EFAULT)?;
                 // 共有しているフレームを書けるようにするなら、コピーオンライトのままにする
                 // (書いたときに写す。共有の相手のページは変えない)
-                let shared = flags.write && self.phys.ref_count(frame) > 1;
+                // (共有のマップは、共有しているのが正しいのでそのまま書けるようにする)
+                let shared =
+                    flags.write && self.phys.ref_count(frame) > 1 && !self.areas.is_shared(page.0);
                 let mapped = MapFlags {
                     write: flags.write && !shared,
                     ..flags
@@ -428,7 +585,10 @@ impl Space {
             self.pages.remove(&page);
             self.space.unmap_page(va);
             self.phys.release_frame(frame);
-            self.areas.insert(page, page + PAGE_SIZE, Some(logical));
+            // 共有のマップは、このアドレス空間から外すだけ(触り直すと中身から同じフレーム)
+            if !self.areas.is_shared(page) {
+                self.areas.insert(page, page + PAGE_SIZE, Some(logical));
+            }
         }
         if hole { Err(Errno::ENOMEM) } else { Ok(()) }
     }
@@ -445,6 +605,16 @@ impl Space {
         for page in pages {
             let va = VirtAddr(page);
             let (frame, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
+            if self.areas.is_shared(page) {
+                // 共有のマップ:同じフレームを、同じ権限で(コピーオンライトにしない)
+                self.phys.add_ref(frame);
+                if child.space.map_page(va, frame, flags).is_err() {
+                    self.phys.release_frame(frame);
+                    return Err(Errno::ENOMEM);
+                }
+                child.pages.insert(page);
+                continue;
+            }
             let writable = flags.write || self.cow.contains(&page);
             let shared = MapFlags {
                 write: false,
@@ -554,7 +724,7 @@ impl Space {
     /// `start..end` に、マップしたページも、予約や触ったら用意する範囲もないか
     pub fn is_free(&self, start: VirtAddr, end: VirtAddr) -> bool {
         self.pages.range(start.0..end.0).next().is_none()
-            && !self.areas.0.range(..end.0).any(|(_, (e, _))| *e > start.0)
+            && !self.areas.0.range(..end.0).any(|(_, a)| a.end > start.0)
     }
 
     /// ユーザーのアドレス `va` を含むページの中身と、その中の位置。権限を確かめる。
@@ -1191,5 +1361,80 @@ pub(crate) mod tests {
             mem.grow_in_place(A + 3 * PAGE_SIZE, 2 * PAGE_SIZE, MapFlags::USER_RW),
             Ok(false)
         );
+    }
+
+    fn shared_mapping() -> (UserMemory, UserMemory, &'static FakePhys) {
+        // 名前のない共有メモリ(MAP_SHARED | MAP_ANONYMOUS)を 2 ページ。1 ページ目だけ触ってから fork
+        let (mut parent, phys) = memory();
+        let obj = crate::mm::shared::AnonShared::new(phys);
+        parent
+            .map_shared(A, 2 * PAGE_SIZE, MapFlags::USER_RW, obj, 0)
+            .unwrap();
+        parent.copy_to_user(A, b"before").unwrap();
+        let child = parent.fork(Box::new(FakeSpace::default())).unwrap();
+        (parent, child, phys)
+    }
+
+    #[test]
+    fn a_shared_mapping_is_not_copied_on_write_after_fork() {
+        let (mut parent, mut child, _) = shared_mapping();
+        assert_eq!(read(&mut child, A, 6), b"before");
+        // 子が書いたものが、親に見える(コピーオンライトにしない)
+        child.copy_to_user(A, b"child!").unwrap();
+        assert_eq!(read(&mut parent, A, 6), b"child!");
+    }
+
+    #[test]
+    fn a_page_first_touched_after_fork_is_shared_too() {
+        // fork の後で初めて触ったページも、同じ中身から取る
+        let (mut parent, mut child, _) = shared_mapping();
+        parent.copy_to_user(A + PAGE_SIZE, b"late").unwrap();
+        assert_eq!(read(&mut child, A + PAGE_SIZE, 4), b"late");
+    }
+
+    #[test]
+    fn shared_frames_live_until_the_last_mapping_goes() {
+        let (parent, child, phys) = shared_mapping();
+        drop(parent);
+        assert!(phys.live_frames() > 0, "子がまだ使っている");
+        drop(child);
+        assert_eq!(phys.live_frames(), 0);
+    }
+
+    #[test]
+    fn protecting_a_shared_mapping_keeps_it_shared() {
+        // 読み出し専用にしてから書けるように戻しても、コピーオンライトにはならない
+        let (mut parent, mut child, _) = shared_mapping();
+        child.protect(A, PAGE_SIZE, MapFlags::USER_R).unwrap();
+        child.protect(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        child.copy_to_user(A, b"again!").unwrap();
+        assert_eq!(read(&mut parent, A, 6), b"again!");
+    }
+
+    #[test]
+    fn discarding_a_shared_mapping_keeps_its_contents() {
+        // MADV_DONTNEED:共有のマップは、このアドレス空間から外すだけ。触り直すと同じ中身
+        let (mut parent, mut child, _) = shared_mapping();
+        parent.discard(A, PAGE_SIZE).unwrap();
+        assert_eq!(read(&mut parent, A, 6), b"before");
+        child.copy_to_user(A, b"later!").unwrap();
+        assert_eq!(read(&mut parent, A, 6), b"later!");
+    }
+
+    #[test]
+    fn a_shared_mapping_can_start_in_the_middle_of_its_pages() {
+        // ファイルの途中(ページ 3)からマップする。範囲を切っても、ページの番号はずれない
+        let (mut mem, phys) = memory();
+        let obj = crate::mm::shared::AnonShared::new(phys);
+        mem.map_shared(A, 2 * PAGE_SIZE, MapFlags::USER_RW, obj.clone(), 3)
+            .unwrap();
+        mem.copy_to_user(A + PAGE_SIZE, b"page4").unwrap();
+        // 先頭のページを外しても、残りはページ 4 のまま
+        mem.unmap(A, PAGE_SIZE);
+        let mut other = UserMemory::new(Box::new(FakeSpace::default()), phys);
+        other
+            .map_shared(A, PAGE_SIZE, MapFlags::USER_RW, obj, 4)
+            .unwrap();
+        assert_eq!(read(&mut other, A, 5), b"page4");
     }
 }

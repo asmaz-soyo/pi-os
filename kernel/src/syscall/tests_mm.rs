@@ -757,3 +757,82 @@ fn rusage_puts_user_and_system_time_in_timevals() {
     assert_eq!(&b[24..32], &7u64.to_le_bytes());
     assert!(b[32..].iter().all(|&x| x == 0));
 }
+
+const MAP_SHARED: u64 = 0x01;
+
+#[test]
+fn a_shared_mapping_of_a_memfd_is_the_file_itself() {
+    // MAP_SHARED でマップした memfd:マップから読むとファイルの中身、マップに書くとファイルが変わる
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, b"m\0");
+    let fd = call(&mut p, nr::MEMFD_CREATE, [SCRATCH, 0, 0, 0, 0, 0]);
+    put(&mut p, SCRATCH + 0x100, b"hello");
+    assert_eq!(
+        call(&mut p, nr::WRITE, [fd, SCRATCH + 0x100, 5, 0, 0, 0]),
+        5
+    );
+    let at = call(
+        &mut p,
+        nr::MMAP,
+        [0, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0],
+    );
+    assert_eq!(get(&mut p, at, 5), b"hello");
+    put(&mut p, at, b"HE");
+    assert_eq!(
+        call(&mut p, nr::PREAD64, [fd, SCRATCH + 0x200, 5, 0, 0, 0]),
+        5
+    );
+    assert_eq!(get(&mut p, SCRATCH + 0x200, 5), b"HEllo");
+    // ファイルに書いたものも、マップに見える
+    put(&mut p, SCRATCH + 0x100, b"!");
+    assert_eq!(
+        call(&mut p, nr::PWRITE64, [fd, SCRATCH + 0x100, 1, 4, 0, 0]),
+        1
+    );
+    assert_eq!(get(&mut p, at, 5), b"HEll!");
+    // msync は成功する(中身はもともとファイルのページ)
+    assert_eq!(call(&mut p, nr::MSYNC, [at, 0x1000, 4, 0, 0, 0]), 0);
+}
+
+#[test]
+fn moving_a_shared_mapping_keeps_it_shared() {
+    // mremap で動かしても、同じ中身(ファイルのページ)を見続ける
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, b"m\0");
+    let fd = call(&mut p, nr::MEMFD_CREATE, [SCRATCH, 0, 0, 0, 0, 0]);
+    assert_eq!(call(&mut p, nr::FTRUNCATE, [fd, 0x3000, 0, 0, 0, 0]), 0);
+    let at = call(
+        &mut p,
+        nr::MMAP,
+        [0, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0],
+    );
+    put(&mut p, at, b"abc");
+    // すぐ後ろをふさいで、動かさないと伸ばせないようにする
+    let blocker = call(
+        &mut p,
+        nr::MMAP,
+        [
+            at + 0x1000,
+            0x1000,
+            PROT_READ,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            NO_FD,
+            0,
+        ],
+    );
+    assert_eq!(blocker, at + 0x1000);
+    const MREMAP_MAYMOVE: u64 = 1;
+    let moved = call(
+        &mut p,
+        nr::MREMAP,
+        [at, 0x1000, 0x3000, MREMAP_MAYMOVE, 0, 0],
+    );
+    assert_ne!(moved, at);
+    assert_eq!(get(&mut p, moved, 3), b"abc");
+    put(&mut p, moved + 0x2000, b"z");
+    assert_eq!(
+        call(&mut p, nr::PREAD64, [fd, SCRATCH + 0x100, 1, 0x2000, 0, 0]),
+        1
+    );
+    assert_eq!(get(&mut p, SCRATCH + 0x100, 1), b"z");
+}

@@ -9,6 +9,7 @@ use hal::mmu::MapFlags;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
 const PROT_READ: u64 = 1;
+const MAP_SHARED: u64 = 0x01;
 const MAP_FIXED: u64 = 0x10;
 const MADV_DONTNEED: u64 = 4;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -87,6 +88,19 @@ pub fn mmap(
         p.mem.reserve(VirtAddr(start), len);
         return Ok(start);
     };
+    // 共有のマップ(MAP_SHARED、MAP_SHARED_VALIDATE):マップした全員が同じフレームを見る
+    if flags & MAP_SHARED != 0 {
+        let obj: Option<alloc::sync::Arc<dyn crate::mm::shared::SharedPages>> = match &file {
+            None => Some(crate::mm::shared::AnonShared::new(p.mem.phys())),
+            Some(f) => f.file.shared_pages(),
+        };
+        if let Some(obj) = obj {
+            p.mem
+                .map_shared(VirtAddr(start), len, map_flags, obj, offset / PAGE_SIZE)?;
+            return Ok(start);
+        }
+        // 中身をフレームに置かないファイル(ext2 など):下の写しになる
+    }
     let Some(f) = file else {
         // 名前のないメモリ:触ったときに 0 のページを用意する(デマンドページング)。
         // 大きく取って少しだけ使うプログラム(mimalloc、V8 など)でも、使った分のフレームで済む
@@ -147,6 +161,18 @@ pub fn madvise(p: &mut Process, addr: u64, len: u64, advice: u64) -> Result<u64,
     Ok(0)
 }
 
+/// msync(addr, len, flags)。共有のマップの中身は、もともとファイルのページ(tmpfs、memfd)
+/// なので、書き戻すものはない
+pub fn msync(_p: &mut Process, addr: u64, _len: u64, flags: u64) -> Result<u64, Errno> {
+    const MS_ASYNC: u64 = 1;
+    const MS_INVALIDATE: u64 = 2;
+    const MS_SYNC: u64 = 4;
+    if !addr.is_multiple_of(PAGE_SIZE) || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(0)
+}
+
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
@@ -172,6 +198,15 @@ pub fn mremap(
         return Err(Errno::EINVAL);
     }
     let (old_size, new_size) = (page_up(old_size), page_up(new_size));
+    // 共有のマップ:同じ中身をマップし直す(中身を写すと、共有でなくなる)
+    if p.mem.is_shared(VirtAddr(old)) {
+        return p.mem.remap_shared(
+            VirtAddr(old),
+            old_size,
+            new_size,
+            flags & MREMAP_MAYMOVE != 0,
+        );
+    }
     let mut pages = alloc::vec::Vec::new();
     let mut at = old;
     while at < old + old_size {

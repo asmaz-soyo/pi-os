@@ -175,6 +175,23 @@ impl Pages {
     }
 }
 
+/// tmpfs と memfd のファイルの共有のマップ(MAP_SHARED):ファイルのフレームをそのままマップする
+impl crate::mm::shared::SharedPages for Pages {
+    fn frame(&self, index: u64) -> Result<PhysAddr, Errno> {
+        let mut inner = self.inner.lock();
+        let pa = match inner.frames.get(&index) {
+            Some(&pa) => pa,
+            None => {
+                let pa = self.store.take()?;
+                inner.frames.insert(index, pa);
+                pa
+            }
+        };
+        self.store.phys.add_ref(pa);
+        Ok(pa)
+    }
+}
+
 impl Drop for Pages {
     fn drop(&mut self) {
         for (_, pa) in core::mem::take(&mut self.inner.lock().frames) {

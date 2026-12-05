@@ -141,6 +141,7 @@ pub mod nr {
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
+    pub const MSYNC: u64 = 227;
     pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
     pub const RENAMEAT2: u64 = 276;
@@ -417,6 +418,7 @@ table! {
     nr::EXECVE, "execve", 3 => |p, a| proc::execve(p, a[0], a[1], a[2]);
     nr::MMAP, "mmap", 6 => |p, a| result(mm::mmap(p, a[0], a[1], a[2], a[3], a[4], a[5]));
     nr::MPROTECT, "mprotect", 3 => |p, a| result(mm::mprotect(p, a[0], a[1], a[2]));
+    nr::MSYNC, "msync", 3 => |p, a| result(mm::msync(p, a[0], a[1], a[2]));
     // 助言は無視してよい
     nr::MADVISE, "madvise", 3 => |p, a| result(mm::madvise(p, a[0], a[1], a[2]));
     nr::ACCEPT4, "accept4", 4 => |p, a| result(net::accept4(p, a[0], a[1], a[2], a[3]));

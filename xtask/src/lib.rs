@@ -624,6 +624,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("childtime", &[]),
     ("jitcache", &[]),
     ("realloc", &[]),
+    ("shmem", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["uname", "-sm"]),

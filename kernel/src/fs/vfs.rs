@@ -159,6 +159,13 @@ pub trait File: Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// 共有のマップ(MAP_SHARED)で、マップした全員が同じフレームを見られる中身。
+    /// 中身をフレームに置くファイル(tmpfs、memfd)だけ。ないファイルは、マップしたときの
+    /// 写しになる(書いてもファイルに戻らない。ページキャッシュができるまでの制限)
+    fn shared_pages(&self) -> Option<Arc<dyn crate::mm::shared::SharedPages>> {
+        None
+    }
+
     /// 書き込めないファイルシステムのファイルか(open で書き込みを求められたら EROFS にする)
     fn is_read_only(&self) -> bool {
         false

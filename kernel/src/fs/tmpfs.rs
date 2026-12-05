@@ -102,7 +102,7 @@ macro_rules! meta_ops {
 }
 
 struct TmpFile {
-    data: Pages,
+    data: Arc<Pages>,
     meta: SpinLock<Meta>,
     ino: u64,
 }
@@ -113,7 +113,7 @@ pub fn anonymous_file(phys: &'static dyn hal::mmu::PhysMemory) -> Arc<dyn File> 
     static NEXT: AtomicU64 = AtomicU64::new(1);
     Arc::new(TmpFile {
         // 上限はほかの tmpfs と同じく決めず、フレームがなくなったら ENOSPC
-        data: Pages::new(PageStore::new(phys, usize::MAX / 2)),
+        data: Arc::new(Pages::new(PageStore::new(phys, usize::MAX / 2))),
         meta: Meta::new(0o777),
         ino: 0x8000_0000 + NEXT.fetch_add(1, Ordering::Relaxed),
     })
@@ -141,6 +141,10 @@ impl File for TmpFile {
         self.data.truncate(len);
         Meta::modified(&self.meta);
         Ok(())
+    }
+
+    fn shared_pages(&self) -> Option<Arc<dyn crate::mm::shared::SharedPages>> {
+        Some(self.data.clone())
     }
 }
 
@@ -316,7 +320,7 @@ impl FileSystem for Tmpfs {
         let mut nodes = self.nodes.lock();
         Self::check_new(&nodes, path)?;
         let file: Arc<dyn File> = Arc::new(TmpFile {
-            data: Pages::new(self.store.clone()),
+            data: Arc::new(Pages::new(self.store.clone())),
             meta: Meta::new(mode),
             ino: self.next_ino.fetch_add(1, Ordering::Relaxed),
         });
