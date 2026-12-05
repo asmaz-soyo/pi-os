@@ -76,6 +76,8 @@ QuickJS のソースは `user/third_party/quickjs/`(MIT ライセンス)にあ�
 cargo xtask run                    # QEMU virt で起動
 cargo xtask run --bsp raspi3       # QEMU raspi3b で起動
 cargo xtask run --trace syscall    # システムコールを表示しながら起動
+cargo xtask run --gdb              # GDB を待って起動(最初の命令の前で止まる)
+cargo xtask gdb boot               # 別の端末で:起動を 1 命令ずつ追う(syscall:システムコールを見張る)
 cargo xtask test                   # ホストの単体テスト
 cargo xtask test --bsp qemu-virt   # QEMU の中で動くカーネル内テスト
 cargo xtask test --snapshot        # UART 出力のスナップショット

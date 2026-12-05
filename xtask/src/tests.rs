@@ -96,14 +96,16 @@ fn run_defaults_to_qemu_virt() {
         parse(&["run"]),
         Ok(Task::Run {
             bsp: Bsp::QemuVirt,
-            trace: false
+            trace: false,
+            gdb: false,
         })
     );
     assert_eq!(
         parse(&["run", "--bsp", "qemu-virt"]),
         Ok(Task::Run {
             bsp: Bsp::QemuVirt,
-            trace: false
+            trace: false,
+            gdb: false,
         })
     );
 }
@@ -130,7 +132,8 @@ fn parses_raspi3_bsp() {
         parse(&["run", "--bsp", "raspi3"]),
         Ok(Task::Run {
             bsp: Bsp::Raspi3,
-            trace: false
+            trace: false,
+            gdb: false,
         })
     );
     assert_eq!(
@@ -213,6 +216,20 @@ fn snapshot_plan_checks_boot_panic_and_fault_output_for_each_bsp() {
                 JOBS_SCRIPT
             ),
             format!(
+                "gdb tools/gdb/boot.gdb (expect {:?}) <= timeout 60 qemu-system-aarch64 {VIRT_ARGS} \
+                 -gdb tcp::12340 -S -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt \
+                 | timeout 60 gdb-multiarch -q -batch -ex target remote :12340 -x tools/gdb/pios.gdb \
+                 -x tools/gdb/boot.gdb -ex kill target/aarch64-unknown-none/debug/bsp-qemu-virt",
+                GDB_BOOT_EXPECT
+            ),
+            format!(
+                "gdb tools/gdb/syscall.gdb (expect {:?}) <= timeout 60 qemu-system-aarch64 {VIRT_ARGS} \
+                 -gdb tcp::12340 -S -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt \
+                 | timeout 60 gdb-multiarch -q -batch -ex target remote :12340 -x tools/gdb/pios.gdb \
+                 -x tools/gdb/syscall.gdb -ex kill target/aarch64-unknown-none/debug/bsp-qemu-virt",
+                GDB_SYSCALL_EXPECT
+            ),
+            format!(
                 "snapshot tests/snapshots/qemu-virt-reboot.txt (exit 0, script {:?}) <= timeout 60 \
                  qemu-system-aarch64 {VIRT_ARGS} -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt",
                 REBOOT_SCRIPT
@@ -248,7 +265,8 @@ fn run_plan_builds_then_boots_interactively() {
     assert_eq!(
         displays(&plan(Task::Run {
             bsp: Bsp::Raspi3,
-            trace: false
+            trace: false,
+            gdb: false,
         })),
         [
             build("bsp-raspi3"),
@@ -330,13 +348,15 @@ fn run_with_syscall_trace_builds_the_trace_feature() {
         parse(&["run", "--trace", "syscall"]),
         Ok(Task::Run {
             bsp: Bsp::QemuVirt,
-            trace: true
+            trace: true,
+            gdb: false,
         })
     );
     assert!(parse(&["run", "--trace", "everything"]).is_err());
     let steps = displays(&plan(Task::Run {
         bsp: Bsp::QemuVirt,
         trace: true,
+        gdb: false,
     }));
     assert_eq!(
         steps[0],
@@ -630,4 +650,60 @@ fn the_real_bsps_are_read_from_the_source_tree() {
         "{md}"
     );
     assert!(md.contains("| `gicv2` |"), "{md}");
+}
+
+#[test]
+fn run_with_gdb_waits_for_the_debugger() {
+    assert_eq!(
+        parse(&["run", "--gdb"]),
+        Ok(Task::Run {
+            bsp: Bsp::QemuVirt,
+            trace: false,
+            gdb: true,
+        })
+    );
+    assert_eq!(
+        parse(&["run", "--bsp", "raspi3", "--gdb"]),
+        Ok(Task::Run {
+            bsp: Bsp::Raspi3,
+            trace: false,
+            gdb: true,
+        })
+    );
+    // QEMU は 1234 番で GDB を待ち(-s)、最初の命令の前で止まっている(-S)
+    let steps = displays(&plan(parse(&["run", "--gdb"]).unwrap()));
+    assert!(
+        steps
+            .last()
+            .unwrap()
+            .ends_with("-s -S -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt"),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn gdb_connects_to_qemu_with_the_pios_scripts() {
+    assert_eq!(
+        displays(&plan(parse(&["gdb"]).unwrap())),
+        [
+            "gdb-multiarch -q -ex target remote :1234 -x tools/gdb/pios.gdb \
+          target/aarch64-unknown-none/debug/bsp-qemu-virt"
+        ]
+    );
+    assert_eq!(
+        displays(&plan(parse(&["gdb", "--bsp", "raspi3", "boot"]).unwrap())),
+        [
+            "gdb-multiarch -q -ex target remote :1234 -x tools/gdb/pios.gdb -x tools/gdb/boot.gdb \
+          target/aarch64-unknown-none/debug/bsp-raspi3"
+        ]
+    );
+    assert!(parse(&["gdb", "nosuchscript"]).is_err());
+    // スクリプトはどれも tools/gdb にある
+    for name in GDB_SCRIPTS {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert!(
+            root.join(format!("tools/gdb/{name}.gdb")).exists(),
+            "{name}"
+        );
+    }
 }

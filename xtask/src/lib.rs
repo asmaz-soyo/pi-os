@@ -27,7 +27,8 @@ pub const TARGET_CRATES: &[&str] = &[
 pub const TARGET_ONLY_CRATES: &[&str] =
     &["userland", "boot", "ktest", "bsp-qemu-virt", "bsp-raspi3"];
 
-pub const USAGE: &str = "usage: cargo xtask <build | run [--bsp <bsp> | --trace syscall] | \
+pub const USAGE: &str = "usage: cargo xtask <build | run [--bsp <bsp>] [--gdb] | run --trace syscall | \
+                         gdb [--bsp <bsp>] [boot | syscall] | \
                          test [--bsp <bsp> | --snapshot] | docs [--check] | ci | \
                          disk-get <path in Pi-OS> <path on host>>\n  \
                          bsp: qemu-virt, raspi3";
@@ -36,10 +37,16 @@ pub const USAGE: &str = "usage: cargo xtask <build | run [--bsp <bsp> | --trace 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Task {
     Build,
-    /// QEMU で起動する。`trace` ならシステムコールを表示する
+    /// QEMU で起動する。`trace` ならシステムコールを表示する。`gdb` なら GDB を待つ(-s -S)
     Run {
         bsp: Bsp,
         trace: bool,
+        gdb: bool,
+    },
+    /// QEMU(`run --gdb`)に GDB をつなぐ。`script` は tools/gdb/<名前>.gdb
+    Gdb {
+        bsp: Bsp,
+        script: Option<String>,
     },
     Test(TestKind),
     /// 自動生成のドキュメントを作る。`check` なら作らずに差分がないことだけ確かめる
@@ -196,15 +203,40 @@ pub fn parse(args: &[&str]) -> Result<Task, String> {
         ["run"] => Ok(Task::Run {
             bsp: Bsp::QemuVirt,
             trace: false,
+            gdb: false,
+        }),
+        ["run", "--gdb"] => Ok(Task::Run {
+            bsp: Bsp::QemuVirt,
+            trace: false,
+            gdb: true,
         }),
         ["run", "--bsp", bsp] => Ok(Task::Run {
             bsp: Bsp::parse(bsp)?,
             trace: false,
+            gdb: false,
+        }),
+        ["run", "--bsp", bsp, "--gdb"] => Ok(Task::Run {
+            bsp: Bsp::parse(bsp)?,
+            trace: false,
+            gdb: true,
         }),
         ["run", "--trace", "syscall"] => Ok(Task::Run {
             bsp: Bsp::QemuVirt,
             trace: true,
+            gdb: false,
         }),
+        ["gdb", rest @ ..] => {
+            let (bsp, rest) = match rest {
+                ["--bsp", bsp, rest @ ..] => (Bsp::parse(bsp)?, rest),
+                _ => (Bsp::QemuVirt, rest),
+            };
+            let script = match rest {
+                [] => None,
+                [name] if GDB_SCRIPTS.contains(name) => Some(name.to_string()),
+                _ => return Err(USAGE.to_string()),
+            };
+            Ok(Task::Gdb { bsp, script })
+        }
         ["docs"] => Ok(Task::Docs { check: false }),
         ["docs", "--check"] => Ok(Task::Docs { check: true }),
         ["test"] => Ok(Task::Test(TestKind::Host)),
@@ -300,6 +332,14 @@ pub enum Step {
         cases: Vec<(String, Vec<String>)>,
         cmd: Cmd,
     },
+    /// GDB:`qemu` を GDB 待ちで起動し、`gdb` でスクリプトを流して、出力に `expect` が
+    /// すべて出ることを確かめる
+    Gdb {
+        script: String,
+        expect: Vec<String>,
+        qemu: Cmd,
+        gdb: Cmd,
+    },
     /// ディスクイメージ `disk` のルートの ext2 から、`from` を `to` に写す
     DiskGet {
         disk: String,
@@ -314,6 +354,12 @@ impl fmt::Display for Step {
             Self::Run(cmd) => write!(f, "{cmd}"),
             Self::MakeDisk { path } => write!(f, "make disk {path}"),
             Self::DiskGet { disk, from, to } => write!(f, "copy {from} from {disk} to {to}"),
+            Self::Gdb {
+                script,
+                expect,
+                qemu,
+                gdb,
+            } => write!(f, "gdb {script} (expect {expect:?}) <= {qemu} | {gdb}"),
             Self::GenerateDocs { path, check } => {
                 write!(f, "generate {path}{}", if *check { " (check)" } else { "" })
             }
@@ -337,7 +383,7 @@ impl fmt::Display for Step {
 pub fn plan(task: Task) -> Vec<Step> {
     match task {
         Task::Build => target_builds(),
-        Task::Run { bsp, trace } => {
+        Task::Run { bsp, trace, gdb } => {
             let mut build = kernel_build(bsp);
             if trace {
                 build
@@ -346,9 +392,22 @@ pub fn plan(task: Task) -> Vec<Step> {
             }
             let mut steps = vec![Step::Run(build)];
             steps.extend(bsp.prepare());
-            steps.push(Step::Run(bsp.qemu(&bsp.kernel_elf())));
+            let mut qemu = bsp.qemu(&bsp.kernel_elf());
+            if gdb {
+                // -s:1234 番で GDB を待つ。-S:最初の命令の前で止まっている(`cargo xtask gdb` でつなぐ)
+                let at = qemu.args.len() - 2;
+                qemu.args
+                    .splice(at..at, ["-s".to_string(), "-S".to_string()]);
+            }
+            steps.push(Step::Run(qemu));
             steps
         }
+        Task::Gdb { bsp, script } => vec![Step::Run(gdb_command(
+            &bsp.kernel_elf(),
+            GDB_PORT,
+            script.as_deref(),
+            false,
+        ))],
         Task::Docs { check } => docs_steps(check),
         Task::DiskGet { from, to } => vec![Step::DiskGet {
             disk: VIRT_DISK.to_string(),
@@ -467,6 +526,67 @@ pub const GPIO_SCRIPT: &[(&str, &str)] = &[
     ("$ ", "exit\r"),
 ];
 
+/// tools/gdb にある GDB のスクリプト(`cargo xtask gdb <名前>`)
+pub const GDB_SCRIPTS: &[&str] = &["boot", "syscall"];
+/// `run --gdb` の QEMU が GDB を待つポート(QEMU の -s と同じ)
+const GDB_PORT: u16 = 1234;
+/// テストの QEMU が GDB を待つポート(手で動かしている `run --gdb` とぶつからないように)
+const GDB_TEST_PORT: u16 = 12340;
+/// boot.gdb の出力に出るはずのもの:物理アドレスの _start(MMU off)から、higher half に跳んで
+/// (MMU on)kernel_main で止まるまで
+pub const GDB_BOOT_EXPECT: &[&str] = &[
+    "<_start>:",
+    "MMU off",
+    "--- higher half",
+    "MMU on",
+    "kernel_main ()",
+];
+/// syscall.gdb の出力に出るはずのもの:最初のプログラム(/bin/hello)の write と exit_group、
+/// 次のプログラム(musl)の set_tid_address
+pub const GDB_SYSCALL_EXPECT: &[&str] = &["64 write", "94 exit_group", "96 set_tid_address"];
+
+/// QEMU につなぐ GDB のコマンド。`batch` なら、スクリプトを流したら QEMU ごと終わる(テスト用)
+fn gdb_command(elf: &str, port: u16, script: Option<&str>, batch: bool) -> Cmd {
+    let mut args = vec!["-q".to_string()];
+    if batch {
+        args.push("-batch".to_string());
+    }
+    args.extend([
+        "-ex".to_string(),
+        format!("target remote :{port}"),
+        "-x".to_string(),
+        "tools/gdb/pios.gdb".to_string(),
+    ]);
+    if let Some(name) = script {
+        args.extend(["-x".to_string(), format!("tools/gdb/{name}.gdb")]);
+    }
+    if batch {
+        args.extend(["-ex".to_string(), "kill".to_string()]);
+    }
+    args.push(elf.to_string());
+    Cmd::new("gdb-multiarch", &args)
+}
+
+/// GDB のスクリプトを QEMU で流し、出力に `expect` が出ることを確かめる手順
+fn gdb_check(bsp: Bsp, script: &str, expect: &[&str]) -> Step {
+    let mut qemu = bsp.qemu(&bsp.kernel_elf());
+    let at = qemu.args.len() - 2;
+    qemu.args.splice(
+        at..at,
+        [
+            "-gdb".to_string(),
+            format!("tcp::{GDB_TEST_PORT}"),
+            "-S".to_string(),
+        ],
+    );
+    Step::Gdb {
+        script: format!("tools/gdb/{script}.gdb"),
+        expect: expect.iter().map(|s| s.to_string()).collect(),
+        qemu: qemu.with_timeout(60),
+        gdb: gdb_command(&bsp.kernel_elf(), GDB_TEST_PORT, Some(script), true).with_timeout(60),
+    }
+}
+
 /// virt で reboot(2) を確かめる入力:BusyBox の reboot -f で再起動し(PSCI の SYSTEM_RESET。
 /// QEMU はカーネルを読み直して起動し直す)、2 回目の起動のプロンプトで poweroff -f する
 /// (セミホスティングで終了コード 0)。Pi-OS の init はカーネルの中にあって PID 1 がいないので、
@@ -562,6 +682,9 @@ fn snapshot_tests() -> Vec<Step> {
                     script: to_script(JOBS_SCRIPT),
                     cmd: bsp.qemu(&bsp.kernel_elf()).with_timeout(30),
                 });
+                // GDB:起動を 1 命令ずつ追う、システムコールを見張る
+                steps.push(gdb_check(bsp, "boot", GDB_BOOT_EXPECT));
+                steps.push(gdb_check(bsp, "syscall", GDB_SYSCALL_EXPECT));
                 // 再起動して、2 回目の起動で電源を切る(2 回起動するので長めに待つ)
                 steps.push(Step::Snapshot {
                     expected: "tests/snapshots/qemu-virt-reboot.txt".to_string(),

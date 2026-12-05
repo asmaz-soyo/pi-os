@@ -41,12 +41,51 @@ fn execute(step: &Step) -> Result<(), String> {
         Step::MakeDisk { path } => make_disk(path, &[]),
         Step::DiskGet { disk, from, to } => disk_get(disk, from, to),
         Step::Compat { cases, cmd } => compat(cases, cmd),
+        Step::Gdb {
+            expect, qemu, gdb, ..
+        } => gdb_check(expect, qemu, gdb),
         Step::Snapshot {
             expected,
             exit_code,
             script,
             cmd,
         } => snapshot(expected, *exit_code, script, cmd),
+    }
+}
+
+/// QEMU を GDB 待ちで起動し、GDB でスクリプトを流して、出力に `expect` がすべて出るかを見る。
+/// QEMU が待ち受けを始める前につなぐと断られるので、そのときは少し待ってつなぎ直す
+fn gdb_check(expect: &[String], qemu: &Cmd, gdb: &Cmd) -> Result<(), String> {
+    let mut vm = command(qemu)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start `{qemu}`: {e}"))?;
+    let mut output = String::new();
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let out = command(gdb)
+            .output()
+            .map_err(|e| format!("failed to start `{gdb}` (gdb-multiarch is needed): {e}"))?;
+        output = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        if !output.contains("Connection refused") {
+            break;
+        }
+    }
+    let _ = vm.kill();
+    let _ = vm.wait();
+    let missing: Vec<&String> = expect
+        .iter()
+        .filter(|e| !output.contains(e.as_str()))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "gdb output lacks {missing:?}\n--- gdb output ---\n{output}"
+        ))
     }
 }
 
