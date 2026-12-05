@@ -349,7 +349,7 @@ pub fn plan(task: Task) -> Vec<Step> {
             steps.push(Step::Run(bsp.qemu(&bsp.kernel_elf())));
             steps
         }
-        Task::Docs { check } => vec![docs_step(check)],
+        Task::Docs { check } => docs_steps(check),
         Task::DiskGet { from, to } => vec![Step::DiskGet {
             disk: VIRT_DISK.to_string(),
             from,
@@ -360,10 +360,8 @@ pub fn plan(task: Task) -> Vec<Step> {
         Task::Test(TestKind::Snapshot) => snapshot_tests(),
         Task::Test(TestKind::Compat) => compat_test(),
         Task::Ci => {
-            let mut steps = vec![
-                docs_step(true),
-                Step::Run(Cmd::cargo(&["fmt", "--all", "--check"])),
-            ];
+            let mut steps = docs_steps(true);
+            steps.push(Step::Run(Cmd::cargo(&["fmt", "--all", "--check"])));
             let mut host_clippy = vec!["clippy".to_string(), "--workspace".to_string()];
             host_clippy.extend(exclude_target_only());
             host_clippy.extend(
@@ -403,31 +401,6 @@ fn compat_test() -> Vec<Step> {
                 .with_timeout(60),
         },
     ]
-}
-
-/// 自動生成のシステムコール表の置き場所
-pub const SYSCALL_DOC: &str = "docs/generated/syscalls.md";
-
-fn docs_step(check: bool) -> Step {
-    Step::GenerateDocs {
-        path: SYSCALL_DOC.to_string(),
-        check,
-    }
-}
-
-/// カーネルのシステムコール表から作る Markdown。
-pub fn syscall_table_markdown() -> String {
-    let mut md = String::from(
-        "<!-- cargo xtask docs で生成。手で編集しない -->\n\
-         # 実装済みのシステムコール\n\n\
-         番号は Linux AArch64 と同じ。表の元は `kernel/src/syscall/mod.rs` の `TABLE`。\n\n\
-         | 番号 | 名前 | 引数の数 |\n| --- | --- | --- |\n",
-    );
-    for s in kernel::syscall::TABLE {
-        md.push_str(&format!("| {} | `{}` | {} |\n", s.nr, s.name, s.args));
-    }
-    md.push_str(&format!("\n合計 {} 個\n", kernel::syscall::TABLE.len()));
-    md
 }
 
 fn exclude_target_only() -> Vec<String> {
@@ -835,6 +808,9 @@ fn line_matches(pattern: &str, line: &str) -> bool {
     }
     rest.ends_with(last)
 }
+
+mod gendocs;
+pub use gendocs::*;
 
 #[cfg(test)]
 mod tests;

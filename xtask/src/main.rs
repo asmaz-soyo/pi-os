@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use xtask::{Cmd, Step, compare_snapshot, normalize_output, parse, plan, syscall_table_markdown};
+use xtask::{Cmd, Step, compare_snapshot, normalize_output, parse, plan, render_doc};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -171,7 +171,7 @@ fn llvm_tool(name: &str) -> String {
 /// 自動生成のドキュメントを書く。`check` なら、今のファイルと違えば失敗する。
 fn generate_docs(path: &str, check: bool) -> Result<(), String> {
     let full = root().join(path);
-    let want = syscall_table_markdown();
+    let want = render_doc(path, &root())?;
     if check {
         let have = std::fs::read_to_string(&full).unwrap_or_default();
         if have != want {

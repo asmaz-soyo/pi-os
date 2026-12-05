@@ -258,6 +258,8 @@ fn run_plan_builds_then_boots_interactively() {
 fn ci_plan_runs_checks_then_all_test_layers_then_builds() {
     let mut want = vec![
         "generate docs/generated/syscalls.md (check)".to_string(),
+        "generate docs/generated/bsp.md (check)".to_string(),
+        "generate docs/generated/tracepoints.md (check)".to_string(),
         "cargo fmt --all --check".to_string(),
         format!("cargo clippy --workspace {EXCLUDES} --all-targets --all-features -- -D warnings"),
     ];
@@ -342,8 +344,8 @@ fn docs_task_generates_and_checks_the_syscall_table() {
     assert_eq!(parse(&["docs"]), Ok(Task::Docs { check: false }));
     assert_eq!(parse(&["docs", "--check"]), Ok(Task::Docs { check: true }));
     assert_eq!(
-        displays(&plan(Task::Docs { check: true })),
-        ["generate docs/generated/syscalls.md (check)"]
+        displays(&plan(Task::Docs { check: true }))[0],
+        "generate docs/generated/syscalls.md (check)"
     );
 }
 
@@ -469,4 +471,150 @@ fn the_hardware_image_keeps_the_optional_features() {
         args.contains("--no-default-features --features full"),
         "{args}"
     );
+}
+
+#[test]
+fn every_generated_doc_has_a_step() {
+    assert_eq!(
+        displays(&plan(Task::Docs { check: false })),
+        [
+            "generate docs/generated/syscalls.md",
+            "generate docs/generated/bsp.md",
+            "generate docs/generated/tracepoints.md",
+        ]
+    );
+}
+
+#[test]
+fn the_tracepoint_list_comes_from_the_kernel() {
+    let md = tracepoint_table_markdown();
+    assert!(md.starts_with("<!-- cargo xtask docs で生成。手で編集しない -->"));
+    assert!(md.contains("| `vfs` | `lookup` |"), "{md}");
+    assert!(md.contains("| `syscall` | `syscall` |"), "{md}");
+}
+
+const VIRT_TOML: &str = r#"
+[dependencies]
+hal = { path = "../../hal" }
+pl011 = { path = "../../drivers/pl011" }
+gicv2 = { path = "../../drivers/gicv2" }
+"#;
+
+const VIRT_MAIN: &str = r#"
+// アドレスは QEMU より
+const UART_PHYS: usize = 0x0900_0000;
+/// PL061 GPIO
+const GPIO_PHYS: usize = 0x0903_0000;
+
+struct Board;
+
+impl boot::Board for Board {
+    const NAME: &'static str = "qemu-virt";
+    /// RAM
+    const RAM: Range<u64> = 0x4000_0000..0x4800_0000;
+    #[allow(clippy::single_range_in_vec_init)]
+    const DEVICES: &'static [Range<u64>] =
+        &[0x0800_0000..0x0a00_4000];
+    type Console = Pl011<MmioRegion>;
+
+    fn console() -> &'static SpinLock<Self::Console> {
+        &UART
+    }
+
+    /// PSCI
+    fn start_cpu(cpu: usize, entry: PhysAddr) -> bool {
+        if cpu > 0 { true } else { false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const LATER: usize = 1;
+    const SCRIPT: &str = "
+const f = await tjs.open('/etc/motd', 'r');
+";
+}
+"#;
+
+const RASPI_TOML: &str = r#"
+[dependencies]
+pl011 = { path = "../../drivers/pl011" }
+bcm2836-local-intc = { path = "../../drivers/bcm2836-local-intc" }
+"#;
+
+const RASPI_MAIN: &str = r#"
+/// BCM2837 の UART0
+const UART_PHYS: usize = 0x3F20_1000;
+
+impl boot::Board for Board {
+    const NAME: &'static str = "raspi3";
+    const TIMER_IRQ: u32 = bcm2836_local_intc::CNTPNSIRQ;
+    type Console = Pl011<MmioRegion>;
+}
+"#;
+
+#[test]
+fn the_bsp_table_puts_the_boards_side_by_side() {
+    let md = bsp_table_markdown(&[
+        BspSource {
+            name: "qemu-virt",
+            cargo_toml: VIRT_TOML,
+            main_rs: VIRT_MAIN,
+        },
+        BspSource {
+            name: "raspi3",
+            cargo_toml: RASPI_TOML,
+            main_rs: RASPI_MAIN,
+        },
+    ]);
+    assert!(md.starts_with("<!-- cargo xtask docs で生成。手で編集しない -->"));
+    assert!(md.contains("| 項目 | qemu-virt | raspi3 |"), "{md}");
+    // ドライバ:Cargo.toml の drivers/ への依存
+    assert!(md.contains("| `pl011` | ✓ | ✓ |"), "{md}");
+    assert!(md.contains("| `gicv2` | ✓ | — |"), "{md}");
+    assert!(md.contains("| `bcm2836-local-intc` | — | ✓ |"), "{md}");
+    // 定数と型:複数行もまとめる。書いていないものは既定値
+    assert!(
+        md.contains("| `NAME` | `\"qemu-virt\"` | `\"raspi3\"` |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| `DEVICES` | `&[0x0800_0000..0x0a00_4000]` | (既定) |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| `TIMER_IRQ` | (既定) | `bcm2836_local_intc::CNTPNSIRQ` |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| `Console` | `Pl011<MmioRegion>` | `Pl011<MmioRegion>` |"),
+        "{md}"
+    );
+    // BSP が書いた関数(中身の { } は読み飛ばす)
+    assert!(md.contains("| `start_cpu` | ✓ | (既定) |"), "{md}");
+    // アドレスの定数と、その説明(/// のもの)
+    assert!(
+        md.contains("| `GPIO_PHYS` | `0x0903_0000` | PL061 GPIO |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| `UART_PHYS` | `0x3F20_1000` | BCM2837 の UART0 |"),
+        "{md}"
+    );
+    // テストのモジュールの中(と、文字列の中の JavaScript)は拾わない
+    assert!(!md.contains("LATER") && !md.contains("tjs.open"), "{md}");
+}
+
+#[test]
+fn the_real_bsps_are_read_from_the_source_tree() {
+    let md = render_doc(
+        BSP_DOC,
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
+    )
+    .unwrap();
+    assert!(
+        md.contains("| `NAME` | `\"qemu-virt\"` | `\"raspi3\"` |"),
+        "{md}"
+    );
+    assert!(md.contains("| `gicv2` |"), "{md}");
 }

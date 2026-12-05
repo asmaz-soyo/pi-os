@@ -17,12 +17,17 @@ use pl011::Pl011;
 use pl061::Pl061;
 
 // アドレスは QEMU の hw/arm/virt.c より
+/// PL011 UART(コンソール)
 const UART_PHYS: usize = 0x0900_0000;
+/// PL011 のクロック(virt の apb-pclk)
 const UART_CLOCK_HZ: u32 = 24_000_000;
+/// GICv2 のディストリビュータ(割り込みの振り分け)
 const GICD_PHYS: usize = 0x0800_0000;
+/// GICv2 の CPU インターフェース(コアごとの受け取り)
 const GICC_PHYS: usize = 0x0801_0000;
 /// PL061 GPIO(電源ボタンが GPIO 3)。割り込みは SPI 7 = INTID 39
 const GPIO_PHYS: usize = 0x0903_0000;
+/// 電源ボタンの GPIO の番号(QEMU モニタの system_powerdown で押される)
 const POWER_BUTTON: u32 = 3;
 
 // SAFETY: 各アドレスは virt のデバイス。この static 以外から同じ領域を触らない

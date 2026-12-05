@@ -60,6 +60,82 @@ pub enum Kind {
     NetTx,
 }
 
+/// トレースポイントの説明(docs/generated/tracepoints.md の元)
+pub struct Tracepoint {
+    /// `echo <これ> > /proc/pios/trace` で選ぶ種類
+    pub category: &'static str,
+    /// 記録の行に出る名前
+    pub event: &'static str,
+    /// 行に出るもの
+    pub fields: &'static str,
+    /// 置いた場所
+    pub at: &'static str,
+}
+
+/// すべてのトレースポイント(`Kind::ALL` と同じ順。テストで突き合わせる)
+pub const TRACEPOINTS: [Tracepoint; 10] = [
+    Tracepoint {
+        category: "syscall",
+        event: "syscall",
+        fields: "名前(第 1 引数) = 戻り値、かかった時間",
+        at: "`syscall::dispatch`(システムコールの入口)",
+    },
+    Tracepoint {
+        category: "sched",
+        event: "switch",
+        fields: "次のタスク",
+        at: "`sched::schedule`",
+    },
+    Tracepoint {
+        category: "irq",
+        event: "irq",
+        fields: "割り込みの番号",
+        at: "`IrqTable::dispatch`",
+    },
+    Tracepoint {
+        category: "fault",
+        event: "page_fault",
+        fields: "アドレス、時間",
+        at: "`UserMemory::page_fault`(触ったら用意するページ)",
+    },
+    Tracepoint {
+        category: "fault",
+        event: "cow_fault",
+        fields: "アドレス、時間",
+        at: "`UserMemory::write_fault`(コピーオンライト)",
+    },
+    Tracepoint {
+        category: "disk",
+        event: "disk_read",
+        fields: "セクタ、数、時間",
+        at: "`CountingDevice`(ブロックキャッシュの下)",
+    },
+    Tracepoint {
+        category: "disk",
+        event: "disk_write",
+        fields: "セクタ、数、時間",
+        at: "`CountingDevice`(ブロックキャッシュの下)",
+    },
+    Tracepoint {
+        category: "vfs",
+        event: "lookup",
+        fields: "パスの末尾 16 バイト、hit / miss / miss ENOENT、時間",
+        at: "`Vfs::child`(名前を 1 つ探す)",
+    },
+    Tracepoint {
+        category: "net",
+        event: "net_rx",
+        fields: "インターフェース、長さ、ARP / IPv4 / IPv6 と ICMP / TCP / UDP",
+        at: "`DevAdapter::receive`(smoltcp とデバイスの間)",
+    },
+    Tracepoint {
+        category: "net",
+        event: "net_tx",
+        fields: "インターフェース、長さ、ARP / IPv4 / IPv6 と ICMP / TCP / UDP",
+        at: "`TxToken::consume`(smoltcp とデバイスの間)",
+    },
+];
+
 /// 名前を探した結果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
@@ -171,6 +247,20 @@ fn write_protocols(protocols: u64, out: &mut String) {
 }
 
 impl Kind {
+    /// すべての種類(`TRACEPOINTS` と同じ順)
+    pub const ALL: [Kind; 10] = [
+        Kind::Syscall,
+        Kind::Switch,
+        Kind::Irq,
+        Kind::PageFault,
+        Kind::CowFault,
+        Kind::DiskRead,
+        Kind::DiskWrite,
+        Kind::Lookup,
+        Kind::NetRx,
+        Kind::NetTx,
+    ];
+
     fn category(self) -> u32 {
         match self {
             Kind::Syscall => SYSCALL,
@@ -578,6 +668,23 @@ mod tests {
         assert!(text.contains("2 net_rx if1 54 bytes ipv4/tcp\n"), "{text}");
         assert!(text.contains("2 net_tx if1 42 bytes arp\n"), "{text}");
         assert!(text.contains("2 net_tx if0 84 bytes ipv4/icmp\n"), "{text}");
+    }
+
+    #[test]
+    fn every_kind_is_listed_once_in_the_tracepoint_table() {
+        // docs/generated/tracepoints.md の元。出来事の名前は、記録の行に出る名前と同じ
+        assert_eq!(TRACEPOINTS.len(), Kind::ALL.len());
+        for (kind, tp) in Kind::ALL.iter().zip(TRACEPOINTS) {
+            let mut r = ring();
+            r.start(ALL);
+            r.push(Entry::new(0, 1, *kind, 0, 0, 0));
+            let text = r.render(|_| None);
+            let line = text.lines().last().unwrap();
+            let event = line.split(' ').nth(2).unwrap();
+            assert_eq!(event, tp.event, "{line}");
+            let category = NAMES.iter().find(|(b, _)| *b == kind.category()).unwrap().1;
+            assert_eq!(category, tp.category, "{}", tp.event);
+        }
     }
 
     #[test]
