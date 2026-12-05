@@ -239,38 +239,32 @@ macro_rules! common_tests {
 
         #[test_case]
         fn kernel_threads_take_turns_with_yield() {
+            // 2 つのスレッドが「自分の番になるまで yield で待つ」を 3 回ずつ繰り返す。1 コアなら、
+            // yield が相手に順番を譲らない限り先へ進めない。何コアでも結果は ABABAB になる。
+            // (前は「書いて yield」だけで順番を見ていたが、4 コアでは 2 つが別のコアで同時に走り、
+            // QEMU の仮想 CPU がホストの都合で止まると AAABBB になって、たまに落ちていた)
             use core::sync::atomic::{AtomicUsize, Ordering};
             static LOG: kernel::sync::SpinLock<[u8; 8]> = kernel::sync::SpinLock::new([0; 8]);
-            static LEN: AtomicUsize = AtomicUsize::new(0);
+            static TURN: AtomicUsize = AtomicUsize::new(0);
             fn worker(id: usize) {
                 for _ in 0..3 {
-                    let n = LEN.fetch_add(1, Ordering::SeqCst);
+                    while TURN.load(Ordering::SeqCst) % 2 != id {
+                        kernel::sched::yield_now();
+                    }
+                    let n = TURN.load(Ordering::SeqCst);
                     LOG.lock()[n] = b'A' + id as u8;
-                    kernel::sched::yield_now();
+                    TURN.fetch_add(1, Ordering::SeqCst);
                 }
             }
             let before = kernel::sched::task_count();
-            {
-                // 2 つを同時に走り出させる(ロックを持つあいだは切り替わらない)
-                let starting = kernel::sync::SpinLock::new(());
-                let _guard = starting.lock();
-                let a = kernel::sched::spawn_paused(worker, 0).unwrap();
-                let b = kernel::sched::spawn_paused(worker, 1).unwrap();
-                kernel::sched::wake(a);
-                kernel::sched::wake(b);
-            }
-            while LEN.load(Ordering::SeqCst) < 6 || kernel::sched::task_count() > before {
+            let a = kernel::sched::spawn_paused(worker, 0).unwrap();
+            let b = kernel::sched::spawn_paused(worker, 1).unwrap();
+            kernel::sched::wake(b); // 後の番のほうを先に起こしても、順番は崩れない
+            kernel::sched::wake(a);
+            while TURN.load(Ordering::SeqCst) < 6 || kernel::sched::task_count() > before {
                 kernel::sched::yield_now();
             }
-            // プリエンプションがあるので、きっちり ABABAB とは限らない(書いてから yield するまでの
-            // あいだに切り替わると、相手が 2 回続くことがある)。yield で順番を譲っていれば、
-            // どちらも相手が終わる前に動き出している
-            let log = *LOG.lock();
-            let log = &log[..6];
-            let first = |c| log.iter().position(|&x| x == c).unwrap();
-            let last = |c| log.iter().rposition(|&x| x == c).unwrap();
-            assert_eq!(log.iter().filter(|&&x| x == b'A').count(), 3, "{log:?}");
-            assert!(first(b'B') < last(b'A') && first(b'A') < last(b'B'), "{log:?}");
+            assert_eq!(&LOG.lock()[..6], b"ABABAB");
         }
 
         #[test_case]

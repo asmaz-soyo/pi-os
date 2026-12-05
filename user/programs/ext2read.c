@@ -1,9 +1,16 @@
 // ルート(virtio-blk のディスクの ext2 パーティション)のファイルを読み書きする
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// 失敗したら、どこで何のエラーだったかを出して、その番号で終わる(たまに落ちたときの手がかり)
+static int fail(int code, const char *what) {
+    fprintf(stderr, "ext2read: %s: %s\n", what, strerror(errno));
+    return code;
+}
 
 int main(void) {
     char line[128] = {0};
@@ -22,7 +29,7 @@ int main(void) {
 
     // 書き込み:ファイルを作って読み戻し、ディレクトリを作って消す
     f = fopen("/written.txt", "w");
-    if (!f) return 5;
+    if (!f) return fail(5, "create /written.txt");
     for (int i = 0; i < 200; i++) fprintf(f, "line %03d of a file written to ext2\n", i);
     fclose(f);
     f = fopen("/written.txt", "r");
@@ -30,7 +37,8 @@ int main(void) {
     while (f && fgets(line, sizeof line, f)) lines++;
     if (f) fclose(f);
     if (lines != 200) return 6;
-    if (mkdir("/newdir", 0755) != 0) return 7;
-    if (rmdir("/newdir") != 0 || unlink("/written.txt") != 0) return 8;
+    if (mkdir("/newdir", 0755) != 0) return fail(7, "mkdir /newdir");
+    if (rmdir("/newdir") != 0) return fail(8, "rmdir /newdir");
+    if (unlink("/written.txt") != 0) return fail(8, "unlink /written.txt");
     return 0;
 }
