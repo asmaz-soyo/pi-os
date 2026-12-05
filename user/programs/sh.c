@@ -48,6 +48,8 @@ static int wait_foreground(pid_t pid) {
         return 128 + WSTOPSIG(status);
     }
     if (stopped_job == pid) stopped_job = 0;
+    // 端末は ^C とだけエコーするので、行を改める(bash などと同じ)
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) putchar('\n');
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return WEXITSTATUS(status);
 }

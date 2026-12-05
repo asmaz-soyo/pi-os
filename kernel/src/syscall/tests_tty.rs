@@ -181,3 +181,85 @@ fn a_session_leader_controls_the_terminal_and_picks_the_foreground_group() {
         PROCESSES.exit(pid, crate::process::ExitStatus::Code(0));
     }
 }
+
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const O_RDWR: u64 = 2;
+const AT_FDCWD: u64 = -100i64 as u64;
+
+fn open_rw(p: &mut Process, path: &str) -> u64 {
+    put(p, SCRATCH + 0x800, path.as_bytes());
+    put(p, SCRATCH + 0x800 + path.len() as u64, &[0]);
+    call(p, nr::OPENAT, [AT_FDCWD, SCRATCH + 0x800, O_RDWR, 0, 0, 0])
+}
+
+#[test]
+fn a_pseudo_terminal_pair_is_opened_through_ptmx_and_pts() {
+    // posix_openpt → ptsname(TIOCGPTN)→ unlockpt(TIOCSPTLCK)→ スレーブを開く
+    let (mut p, _) = process();
+    let master = open_rw(&mut p, "/dev/ptmx");
+    assert!((master as i64) >= 0);
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [master, TIOCGPTN, SCRATCH, 0, 0, 0]),
+        0
+    );
+    let n = int_at(&mut p, SCRATCH);
+    let path = std::format!("/dev/pts/{n}");
+    assert_eq!(
+        open_rw(&mut p, &path),
+        err(Errno::EIO),
+        "まだロックされている"
+    );
+    put(&mut p, SCRATCH, &0i32.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [master, TIOCSPTLCK, SCRATCH, 0, 0, 0]),
+        0
+    );
+    let slave = open_rw(&mut p, &path);
+    assert!((slave as i64) >= 0);
+    // スレーブは端末(isatty)。マスターに書いた行を、スレーブが読む
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [slave, TCGETS, SCRATCH, 0, 0, 0]),
+        0
+    );
+    put(&mut p, SCRATCH, b"ls\r");
+    assert_eq!(call(&mut p, nr::WRITE, [master, SCRATCH, 3, 0, 0, 0]), 3);
+    assert_eq!(
+        call(&mut p, nr::READ, [slave, SCRATCH + 0x100, 16, 0, 0, 0]),
+        3
+    );
+    assert_eq!(get(&mut p, SCRATCH + 0x100, 3), b"ls\n");
+    // 窓の大きさはマスターとスレーブで同じ
+    put(
+        &mut p,
+        SCRATCH,
+        &[40u16.to_le_bytes(), 100u16.to_le_bytes(), [0, 0], [0, 0]].concat(),
+    );
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [master, TIOCSWINSZ, SCRATCH, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            nr::IOCTL,
+            [slave, TIOCGWINSZ, SCRATCH + 0x10, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(get(&mut p, SCRATCH + 0x10, 4), [40, 0, 100, 0]);
+    // /dev/pts に見える。TIOCGPTN はマスターだけ
+    assert_eq!(
+        call(&mut p, nr::IOCTL, [slave, TIOCGPTN, SCRATCH, 0, 0, 0]),
+        err(Errno::ENOTTY)
+    );
+    assert!(
+        p.vfs
+            .readdir("/dev/pts")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == std::format!("{n}"))
+    );
+}

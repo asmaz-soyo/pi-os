@@ -159,6 +159,12 @@ pub trait File: Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// 開くと別のファイルになるもの(`/dev/ptmx` を開くと新しい pty のマスター)。
+    /// None なら、このファイルをそのまま開く
+    fn open(&self) -> Option<Result<Arc<dyn File>, Errno>> {
+        None
+    }
+
     /// 端末のジョブ制御(制御端末のセッションと前面のグループ)。端末だけ
     fn job_control(&self) -> Option<&crate::sync::SpinLock<crate::tty::JobControl>> {
         None

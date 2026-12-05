@@ -488,14 +488,23 @@ pub const GPIO_SCRIPT: &[(&str, &str)] = &[
 /// ジョブを終わらせ、Ctrl-Z(\x1a)で止めて fg で続ける。キーを打つのは、ジョブが前面になってから
 /// 出す印(ready、go)を見てから。自作のシェルは空白で区切るだけなので、sh -c の中の空白は ${IFS}
 pub const JOBS_SCRIPT: &[(&str, &str)] = &[
-    ("$ ", "busybox sh -c echo${IFS}first\"\"-mark;exec${IFS}sleep${IFS}30\r"),
+    (
+        "$ ",
+        "busybox sh -c echo${IFS}first\"\"-mark;exec${IFS}sleep${IFS}30\r",
+    ),
     ("first-mark", "\x03"),
-    ("$ ", "busybox sh -c echo${IFS}second\"\"-mark;sleep${IFS}1;echo${IFS}second\"\"-done\r"),
+    (
+        "$ ",
+        "busybox sh -c echo${IFS}second\"\"-mark;sleep${IFS}1;echo${IFS}second\"\"-done\r",
+    ),
     ("second-mark", "\x1a"),
     ("$ ", "fg\r"),
     ("second-done", ""),
-    ("$ ", "busybox env PS1=jobs> busybox sh\r"),
-    ("jobs>", "sh -c 'echo third\"\"-mark; sleep 1; echo third\"\"-done'\r"),
+    ("$ ", "busybox env PS1=jo${IFS:+b}s> busybox sh\r"),
+    (
+        "jobs>",
+        "sh -c 'echo third\"\"-mark; sleep 1; echo third\"\"-done'\r",
+    ),
     ("third-mark", "\x1a"),
     ("jobs>", "jobs\r"),
     ("jobs>", "fg\r"),
@@ -657,6 +666,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("shmem", &[]),
     ("protnone", &[]),
     ("jobstop", &[]),
+    ("pty", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["uname", "-sm"]),

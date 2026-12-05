@@ -24,6 +24,7 @@ pub mod net;
 pub mod panic;
 pub mod percpu;
 pub mod process;
+pub mod pty;
 pub mod rlimit;
 pub mod sched;
 pub mod signal;

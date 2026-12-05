@@ -267,6 +267,24 @@ impl File for DevDir {
     }
 }
 
+/// `/dev/tty`:開いたプロセスの制御端末。pty のスレーブが制御端末ならそれ、なければシリアルの端末
+struct TtyNode(Arc<ConsoleFile>);
+
+impl File for TtyNode {
+    fn stat(&self) -> Stat {
+        self.0.stat()
+    }
+
+    fn open(&self) -> Option<Result<Arc<dyn File>, Errno>> {
+        let me = crate::sched::current();
+        let sid = crate::process::PROCESSES.job_of(me).map(|(_, s)| s);
+        Some(
+            sid.and_then(crate::pty::controlling)
+                .unwrap_or_else(|| Ok(self.0.clone())),
+        )
+    }
+}
+
 /// `/dev` に置くファイルシステム。
 pub struct Devfs {
     console: Arc<ConsoleFile>,
@@ -287,7 +305,16 @@ impl FileSystem for Devfs {
     fn lookup(&self, path: &str) -> Result<Arc<dyn File>, Errno> {
         match path {
             "/" => Ok(Arc::new(DevDir)),
-            "/console" | "/tty" => Ok(self.console.clone()),
+            "/console" => Ok(self.console.clone()),
+            // 開くと、制御端末(pty のスレーブか、シリアルの端末)になる
+            "/tty" => Ok(Arc::new(TtyNode(self.console.clone()))),
+            "/ptmx" => Ok(Arc::new(crate::pty::PtmxNode)),
+            "/pts" => Ok(Arc::new(crate::pty::PtsDir)),
+            other if other.starts_with("/pts/") => {
+                let n: u32 = other[5..].parse().map_err(|_| Errno::ENOENT)?;
+                let pty = crate::pty::find(n).ok_or(Errno::ENOENT)?;
+                Ok(Arc::new(crate::pty::PtsNode(pty)))
+            }
             "/null" => Ok(Arc::new(NullFile)),
             "/zero" => Ok(Arc::new(StreamFile {
                 zero: true,
@@ -318,17 +345,22 @@ impl FileSystem for Devfs {
     }
 
     fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, Errno> {
+        if path == "/pts" {
+            return Ok(crate::pty::pts_entries());
+        }
         if path != "/" {
             return Err(Errno::ENOTDIR);
         }
-        let mut entries: Vec<DirEntry> = ["console", "null", "random", "tty", "urandom", "zero"]
-            .iter()
-            .map(|name| DirEntry {
-                name: alloc::string::String::from(*name),
-                kind: FileKind::CharDevice,
-                ino: 0x1_0001,
-            })
-            .collect();
+        let mut entries: Vec<DirEntry> = [
+            "console", "null", "ptmx", "random", "tty", "urandom", "zero",
+        ]
+        .iter()
+        .map(|name| DirEntry {
+            name: alloc::string::String::from(*name),
+            kind: FileKind::CharDevice,
+            ino: 0x1_0001,
+        })
+        .collect();
         for name in crate::block::names() {
             entries.push(DirEntry {
                 name,

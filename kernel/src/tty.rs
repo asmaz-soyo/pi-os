@@ -25,6 +25,7 @@ pub const ICANON: u32 = 0o2;
 pub const ECHO: u32 = 0o10;
 pub const ECHOE: u32 = 0o20;
 pub const ECHOK: u32 = 0o40;
+pub const ECHOCTL: u32 = 0o1000;
 // c_cc の添字
 pub const VINTR: usize = 0;
 pub const VQUIT: usize = 1;
@@ -64,7 +65,7 @@ impl Default for Termios {
             iflag: ICRNL,
             oflag: OPOST | ONLCR,
             cflag: CS8 | CREAD,
-            lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK,
+            lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL,
             line: 0,
             cc,
         }
@@ -153,8 +154,8 @@ impl Tty {
                 // 読まれていない入力は捨てる(Linux の既定。NOFLSH がないとき)
                 self.line.clear();
                 self.ready.clear();
-                if echoing {
-                    echo(&[b'^', byte + b'@', b'\n']);
+                if echoing && t.lflag & ECHOCTL != 0 {
+                    echo(&[b'^', byte + b'@']);
                 }
                 return Some(sig);
             }
@@ -399,7 +400,10 @@ mod tests {
         let mut echo = Vec::new();
         let sig = tty.input(0x03, &mut |out| echo.extend_from_slice(out));
         assert_eq!(sig, Some(crate::signal::SIGINT));
-        assert_eq!(echo, b"^C\n");
+        assert_eq!(
+            echo, b"^C",
+            "ECHOCTL:制御文字は ^ と文字で見せる(改行はシェルが出す)"
+        );
         type_in(&mut tty, b"x\r");
         assert_eq!(read(&mut tty).unwrap(), b"x\n", "前の行は捨てた");
         assert_eq!(tty.input(0x1c, &mut |_| {}), Some(crate::signal::SIGQUIT));

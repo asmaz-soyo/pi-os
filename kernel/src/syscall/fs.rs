@@ -135,6 +135,11 @@ fn open_path(
     } else {
         file
     };
+    // 開くと別のファイルになるもの(/dev/ptmx、/dev/pts/N、/dev/tty)
+    let file = match file.open() {
+        Some(opened) => opened?,
+        None => file,
+    };
     let fd = p.fds.insert(OpenFile::with_path(file, flags, path))?;
     Ok(fd as u64)
 }
@@ -509,6 +514,41 @@ fn check_tty_read(p: &Process, f: &OpenFile) -> Result<(), Errno> {
     }
 }
 
+/// pty の ioctl:番号(TIOCGPTN)、ロック(TIOCSPTLCK)、窓の大きさ(TIOCGWINSZ / TIOCSWINSZ)。
+/// pty でなければ None
+fn pty_ioctl(p: &mut Process, f: &OpenFile, cmd: u64, arg: u64) -> Option<Result<u64, Errno>> {
+    const TIOCSWINSZ: u64 = 0x5414;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    let pty = crate::pty::pty_of(&*f.file)?;
+    let master = crate::pty::is_master(&*f.file);
+    Some(match cmd {
+        TIOCGPTN if master => p
+            .mem
+            .copy_to_user(VirtAddr(arg), &pty.index().to_le_bytes())
+            .map(|_| 0),
+        TIOCSPTLCK if master => (|| {
+            let mut raw = [0u8; 4];
+            p.mem.copy_from_user(VirtAddr(arg), &mut raw)?;
+            pty.set_locked(i32::from_le_bytes(raw) != 0);
+            Ok(0)
+        })(),
+        TIOCGPTN | TIOCSPTLCK => Err(Errno::ENOTTY),
+        TIOCGWINSZ => {
+            let bytes: vec::Vec<u8> = pty.winsize().iter().flat_map(|v| v.to_le_bytes()).collect();
+            p.mem.copy_to_user(VirtAddr(arg), &bytes).map(|_| 0)
+        }
+        TIOCSWINSZ => (|| {
+            let mut raw = [0u8; 8];
+            p.mem.copy_from_user(VirtAddr(arg), &mut raw)?;
+            let ws = core::array::from_fn(|i| u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]));
+            pty.set_winsize(ws);
+            Ok(0)
+        })(),
+        _ => return None,
+    })
+}
+
 /// 端末のジョブ制御の ioctl。端末でなければ None
 fn tty_job_ioctl(p: &mut Process, f: &OpenFile, cmd: u64, arg: u64) -> Option<Result<u64, Errno>> {
     const TIOCSCTTY: u64 = 0x540E;
@@ -804,6 +844,9 @@ pub fn ioctl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno>
         return Err(Errno::ENOTTY);
     }
     if let Some(r) = tty_job_ioctl(p, &f, cmd, arg) {
+        return r;
+    }
+    if let Some(r) = pty_ioctl(p, &f, cmd, arg) {
         return r;
     }
     match cmd {
