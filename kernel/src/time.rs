@@ -4,7 +4,7 @@
 //! スケジューラやスリープは、後でこのティックの上に作る。
 
 use crate::percpu::{MAX_CPUS, PerCpu};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use hal::timer::Timer;
 
 /// タイマはコアごとのレジスタなので、次のティックと目覚ましもコアごとに持つ。
@@ -115,8 +115,57 @@ pub fn wait_ticks(n: u64) {
     }
 }
 
-/// 起動時の CLOCK_REALTIME(秒)。RTC がないので、ビルドした時刻を使う(NTP はフェーズ2以降)。
+/// 起動時の CLOCK_REALTIME の初期値(秒)。RTC がないので、ビルドした時刻を使う。
+/// 正しい時刻には clock_settime / settimeofday で合わせる(ntpd や `date -s`)
 pub const BOOT_EPOCH: u64 = parse_u64(env!("PIOS_BUILD_EPOCH"));
+
+/// 実時間の時計:実時間 = ずれ + 起動からの時間。合わせるとずれだけが変わり、起動からの時間
+/// (CLOCK_MONOTONIC)は変わらない。起動より前の時刻にも合わせられるよう、ずれは符号付き
+pub struct RealtimeClock {
+    offset: AtomicI64,
+}
+
+impl RealtimeClock {
+    pub const fn new(offset: u64) -> Self {
+        Self {
+            offset: AtomicI64::new(offset as i64),
+        }
+    }
+
+    /// 起動から `boot` たったときの実時間
+    pub fn at(&self, boot: u64) -> u64 {
+        (self.offset.load(Ordering::Relaxed) + boot as i64).max(0) as u64
+    }
+
+    /// 起動から `boot` たった今を、実時間 `real` に合わせる
+    pub fn set(&self, real: u64, boot: u64) {
+        self.offset
+            .store(real as i64 - boot as i64, Ordering::Relaxed);
+    }
+
+    /// 実時間 `real` を起動からの時間に直す(期限つきの待ちに使う)。起動より前なら None
+    pub fn to_boot(&self, real: u64) -> Option<u64> {
+        u64::try_from(real as i64 - self.offset.load(Ordering::Relaxed)).ok()
+    }
+}
+
+/// CLOCK_REALTIME(ナノ秒)
+pub static REALTIME: RealtimeClock = RealtimeClock::new(BOOT_EPOCH * 1_000_000_000);
+
+/// 今の実時間(1970 年からのナノ秒)
+pub fn realtime_ns() -> u64 {
+    REALTIME.at(now_ns())
+}
+
+/// 実時間の期限を、起動からの時間に直す(もう過ぎていれば 0)
+pub fn realtime_to_boot(real_ns: u64) -> u64 {
+    REALTIME.to_boot(real_ns).unwrap_or(0)
+}
+
+/// 実時間を合わせる(clock_settime)
+pub fn set_realtime(real_ns: u64) {
+    REALTIME.set(real_ns, now_ns());
+}
 
 const fn parse_u64(s: &str) -> u64 {
     let b = s.as_bytes();
@@ -168,6 +217,23 @@ pub fn now_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_realtime_clock_can_be_set_and_keeps_running() {
+        // 実時間 = ずれ + 起動からの時間。合わせると、ずれが変わる(起動からの時間は変わらない)
+        let clock = RealtimeClock::new(1_000);
+        assert_eq!(clock.at(5), 1_005);
+        clock.set(2_000_000, 5);
+        assert_eq!(clock.at(5), 2_000_000);
+        assert_eq!(clock.at(10), 2_000_005, "合わせたあとも進む");
+        // 実時間の期限を、起動からの時間に直す(期限つきの待ち)
+        assert_eq!(clock.to_boot(2_000_015), Some(20));
+        assert_eq!(clock.to_boot(1_000), None, "起動より前");
+        // 起動したときより前の時刻(1970 年の近く)にも合わせられる
+        clock.set(3, 10);
+        assert_eq!(clock.at(10), 3);
+        assert_eq!(clock.at(13), 6);
+    }
+
     use super::*;
     use hal::timer::Timer;
     use std::vec::Vec;

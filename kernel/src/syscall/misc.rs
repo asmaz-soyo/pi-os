@@ -19,7 +19,7 @@ const CLOCK_BOOTTIME: u64 = 7;
 pub fn clock_gettime(p: &mut Process, clock: u64, ts: u64) -> Result<u64, Errno> {
     let now = crate::time::now_ns();
     let ns = match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::time::BOOT_EPOCH * 1_000_000_000 + now,
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::time::REALTIME.at(now),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => now,
         CLOCK_PROCESS_CPUTIME_ID => {
             let (u, s) = process_cpu_time(p);
@@ -35,6 +35,40 @@ pub fn clock_gettime(p: &mut Process, clock: u64, ts: u64) -> Result<u64, Errno>
     b[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
     b[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
     p.mem.copy_to_user(VirtAddr(ts), &b)?;
+    Ok(0)
+}
+
+/// clock_settime(clock, timespec):時計を合わせる。合わせられるのは CLOCK_REALTIME だけで、
+/// root(実効 uid 0。Linux の CAP_SYS_TIME)に限る。止まらない時計(MONOTONIC など)は EINVAL
+pub fn clock_settime(p: &mut Process, clock: u64, ts: u64) -> Result<u64, Errno> {
+    let ns = super::time::read_timespec(p, ts)?;
+    if clock != CLOCK_REALTIME {
+        return Err(Errno::EINVAL);
+    }
+    set_realtime(p, ns)
+}
+
+/// settimeofday(tv, tz):clock_settime の古い形。struct timeval は秒とマイクロ秒。
+/// タイムゾーン(`tz`)は Linux でもほぼ使われないので読み捨てる。`tv` が NULL なら何もしない
+pub fn settimeofday(p: &mut Process, tv: u64, _tz: u64) -> Result<u64, Errno> {
+    if tv == 0 {
+        return Ok(0);
+    }
+    let mut b = [0u8; 16];
+    p.mem.copy_from_user(VirtAddr(tv), &mut b)?;
+    let sec = u64::from_le_bytes(b[..8].try_into().unwrap());
+    let usec = u64::from_le_bytes(b[8..].try_into().unwrap());
+    if usec >= 1_000_000 {
+        return Err(Errno::EINVAL);
+    }
+    set_realtime(p, sec.saturating_mul(1_000_000_000) + usec * 1000)
+}
+
+fn set_realtime(p: &Process, ns: u64) -> Result<u64, Errno> {
+    if p.cred.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    crate::time::set_realtime(ns);
     Ok(0)
 }
 

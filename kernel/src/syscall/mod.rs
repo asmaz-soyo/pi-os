@@ -81,6 +81,7 @@ pub mod nr {
     pub const NANOSLEEP: u64 = 101;
     pub const GETITIMER: u64 = 102;
     pub const SETITIMER: u64 = 103;
+    pub const CLOCK_SETTIME: u64 = 112;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
@@ -121,6 +122,7 @@ pub mod nr {
     pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
     pub const PRCTL: u64 = 167;
+    pub const SETTIMEOFDAY: u64 = 170;
     pub const GETPID: u64 = 172;
     pub const SYSINFO: u64 = 179;
     pub const GETUID: u64 = 174;
@@ -356,6 +358,7 @@ table! {
     nr::NANOSLEEP, "nanosleep", 2 => |p, a| result(time::nanosleep(p, a[0]));
     nr::GETITIMER, "getitimer", 2 => |p, a| result(misc::getitimer(p, a[0], a[1]));
     nr::SETITIMER, "setitimer", 3 => |p, a| result(misc::setitimer(p, a[0], a[1], a[2]));
+    nr::CLOCK_SETTIME, "clock_settime", 2 => |p, a| result(misc::clock_settime(p, a[0], a[1]));
     nr::CLOCK_GETTIME, "clock_gettime", 2 => |p, a| result(misc::clock_gettime(p, a[0], a[1]));
     nr::CLOCK_GETRES, "clock_getres", 2 => |p, a| result(misc::clock_getres(p, a[0], a[1]));
     nr::CLOCK_NANOSLEEP, "clock_nanosleep", 4
@@ -409,6 +412,7 @@ table! {
         Action::Return(old as u64)
     };
     nr::PRCTL, "prctl", 5 => |p, a| result(misc::prctl(p, a[0], a[1]));
+    nr::SETTIMEOFDAY, "settimeofday", 2 => |p, a| result(misc::settimeofday(p, a[0], a[1]));
     nr::GETPID, "getpid", 0 => |p, a| Action::Return(p.tgid as u64); // スレッドのグループの番号
     // 資格情報(ADR-0005)
     nr::GETPPID, "getppid", 0 => |p, a| Action::Return(p.ppid as u64);

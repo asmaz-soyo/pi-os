@@ -1336,7 +1336,7 @@ impl Ext2 {
         inode.links = 0;
         inode.size = 0;
         // 削除時刻(秒)。小さな値だと ext3 の orphan リスト(次の inode 番号)と見なされる
-        inode.dtime = (crate::time::BOOT_EPOCH + crate::time::now_ns() / 1_000_000_000) as u32;
+        inode.dtime = (crate::time::realtime_ns() / 1_000_000_000) as u32;
         self.inner.write_inode(ino, &inode)?;
         self.inner.free_inode(ino, is_dir)?;
         if is_dir {

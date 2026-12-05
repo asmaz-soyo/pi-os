@@ -54,7 +54,7 @@ pub fn clock_nanosleep(p: &mut Process, clock: u64, flags: u64, req: u64) -> Res
     let deadline = if flags & TIMER_ABSTIME != 0 {
         // 実時間の時計なら、起動からの時間に直す
         if clock == 0 {
-            t.saturating_sub(crate::time::BOOT_EPOCH * 1_000_000_000)
+            crate::time::realtime_to_boot(t)
         } else {
             t
         }

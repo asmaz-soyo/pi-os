@@ -47,7 +47,7 @@ fn utimens(p: &mut Process, path: &[u8], ts: Option<[(u64, u64); 2]>) -> u64 {
 }
 
 fn now() -> i64 {
-    (crate::time::BOOT_EPOCH + crate::time::now_ns() / 1_000_000_000) as i64
+    (crate::time::realtime_ns() / 1_000_000_000) as i64
 }
 
 #[test]

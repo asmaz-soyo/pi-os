@@ -63,6 +63,7 @@
 | 101 | `nanosleep` | 2 |
 | 102 | `getitimer` | 2 |
 | 103 | `setitimer` | 3 |
+| 112 | `clock_settime` | 2 |
 | 113 | `clock_gettime` | 2 |
 | 114 | `clock_getres` | 2 |
 | 115 | `clock_nanosleep` | 4 |
@@ -103,6 +104,7 @@
 | 165 | `getrusage` | 2 |
 | 166 | `umask` | 1 |
 | 167 | `prctl` | 5 |
+| 170 | `settimeofday` | 2 |
 | 172 | `getpid` | 0 |
 | 173 | `getppid` | 0 |
 | 174 | `getuid` | 0 |
@@ -147,4 +149,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 141 個
+合計 143 個

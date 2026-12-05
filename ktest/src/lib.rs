@@ -312,6 +312,19 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn date_sets_the_realtime_clock() {
+            // date -s は clock_settime を呼ぶ。2001-09-09 01:46:40 UTC(1000000000 秒)に合わせ、
+            // 時計がそこから進むことを見て、元の時刻に戻す
+            let script = b"now=$(date +%s); date -s @1000000000 > /dev/null || exit 3
+                t=$(date +%s); test $t -ge 1000000000 -a $t -le 1000000005 || exit 4
+                test \"$(date -u -d @$t +%Y)\" = 2001 || exit 5
+                touch /tmp/stamp; test $(date -r /tmp/stamp +%s) -lt 1000000010 || exit 6
+                rm /tmp/stamp; date -s @$now > /dev/null";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn tmp_holds_a_file_larger_than_the_kernel_heap() {
             // /tmp(tmpfs)の中身はページに置くので、カーネルのヒープ(4MB)より大きなファイルも持てる。
             // 2 倍ずつ 16MB まで育て、消すと使っていたページが空く

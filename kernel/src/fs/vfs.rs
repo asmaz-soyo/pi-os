@@ -81,9 +81,9 @@ pub struct Timespec {
 impl Timespec {
     /// 今の時刻(CLOCK_REALTIME と同じ:起動時の時刻 + 起動からの時間)
     pub fn now() -> Self {
-        let ns = crate::time::now_ns();
+        let ns = crate::time::realtime_ns();
         Self {
-            sec: (crate::time::BOOT_EPOCH + ns / 1_000_000_000) as i64,
+            sec: (ns / 1_000_000_000) as i64,
             nsec: (ns % 1_000_000_000) as u32,
         }
     }

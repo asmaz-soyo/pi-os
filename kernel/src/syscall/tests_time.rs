@@ -237,3 +237,80 @@ fn oneshot_epoll_reports_once_until_rearmed() {
     watch(&mut p, ep, EPOLL_CTL_MOD, r, EPOLLIN | EPOLLONESHOT);
     assert_eq!(ready(&mut p, ep), (1, EPOLLIN), "MOD で、また知らせる");
 }
+
+#[test]
+fn only_root_sets_the_realtime_clock() {
+    const CLOCK_REALTIME: u64 = 0;
+    const CLOCK_MONOTONIC: u64 = 1;
+    let (mut p, _) = process();
+    // 今の時刻を読んで、そのまま合わせる(ほかのテストと共有の時計なので、動かさない)
+    assert_eq!(
+        call(
+            &mut p,
+            nr::CLOCK_GETTIME,
+            [CLOCK_REALTIME, SCRATCH, 0, 0, 0, 0]
+        ),
+        0
+    );
+    let before = get(&mut p, SCRATCH, 16);
+    assert_eq!(
+        call(
+            &mut p,
+            nr::CLOCK_SETTIME,
+            [CLOCK_REALTIME, SCRATCH, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            nr::CLOCK_GETTIME,
+            [CLOCK_REALTIME, SCRATCH + 0x20, 0, 0, 0, 0]
+        ),
+        0
+    );
+    let sec = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
+    assert!(sec(&get(&mut p, SCRATCH + 0x20, 16)) >= sec(&before));
+    // settimeofday(tv, tz):struct timeval は秒とマイクロ秒。tz は NULL
+    let tv: std::vec::Vec<u8> = [sec(&before), 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    put(&mut p, SCRATCH + 0x40, &tv);
+    assert_eq!(
+        call(&mut p, nr::SETTIMEOFDAY, [SCRATCH + 0x40, 0, 0, 0, 0, 0]),
+        0
+    );
+    // 止まらない時計(MONOTONIC)は合わせられない。ナノ秒が 10 億以上は EINVAL
+    assert_eq!(
+        call(
+            &mut p,
+            nr::CLOCK_SETTIME,
+            [CLOCK_MONOTONIC, SCRATCH, 0, 0, 0, 0]
+        ),
+        err(Errno::EINVAL)
+    );
+    put(&mut p, SCRATCH + 0x60, &timespec(1, 1_000_000_000));
+    assert_eq!(
+        call(
+            &mut p,
+            nr::CLOCK_SETTIME,
+            [CLOCK_REALTIME, SCRATCH + 0x60, 0, 0, 0, 0]
+        ),
+        err(Errno::EINVAL)
+    );
+    // root でなければ EPERM
+    p.cred.set_uid(1000).unwrap();
+    assert_eq!(
+        call(
+            &mut p,
+            nr::CLOCK_SETTIME,
+            [CLOCK_REALTIME, SCRATCH, 0, 0, 0, 0]
+        ),
+        err(Errno::EPERM)
+    );
+    assert_eq!(
+        call(&mut p, nr::SETTIMEOFDAY, [SCRATCH + 0x40, 0, 0, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+}

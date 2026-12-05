@@ -52,7 +52,7 @@ pub fn futex(
                 let at = read_timespec(p, timeout)?;
                 // 実時間の時計なら、起動からの時間に直す
                 Some(if op & FUTEX_CLOCK_REALTIME != 0 {
-                    at.saturating_sub(crate::time::BOOT_EPOCH * 1_000_000_000)
+                    crate::time::realtime_to_boot(at)
                 } else {
                     at
                 })
