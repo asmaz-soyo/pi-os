@@ -29,6 +29,7 @@ pub mod signal;
 pub mod sync;
 pub mod syscall;
 pub mod time;
+pub mod trace;
 pub mod tty;
 pub mod wait;
 

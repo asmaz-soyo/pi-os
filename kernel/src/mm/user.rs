@@ -136,14 +136,14 @@ impl UserMemory {
 
     /// ユーザーが触って翻訳のフォールトになった(触ったら用意するページなら用意して true)
     pub fn page_fault(&mut self, va: VirtAddr, write: bool) -> bool {
-        crate::counters::timed(crate::counters::Event::PageFault, || {
+        crate::counters::timed(crate::counters::Event::PageFault, va.0, || {
             self.inner.lock().page_fault(va, write)
         })
     }
 
     /// ユーザーの書き込みが権限のフォールトになった(コピーオンライトなら写して true)
     pub fn write_fault(&mut self, va: VirtAddr) -> bool {
-        crate::counters::timed(crate::counters::Event::CowFault, || {
+        crate::counters::timed(crate::counters::Event::CowFault, va.0, || {
             self.inner.lock().write_fault(va)
         })
     }

@@ -143,6 +143,26 @@ impl CountingDevice {
     pub fn new(inner: Box<dyn BlockDevice>, counters: &'static Counters) -> Self {
         Self { inner, counters }
     }
+
+    /// `io` の時間を測り、`event` の数とトレースに足す(`blocks` セクタ、先頭は `lba`)
+    fn measure<T>(
+        &mut self,
+        event: Event,
+        lba: u64,
+        blocks: usize,
+        io: impl FnOnce(&mut dyn BlockDevice) -> T,
+    ) -> T {
+        let start = crate::time::now_ns();
+        let r = io(&mut *self.inner);
+        let ns = crate::time::now_ns().saturating_sub(start);
+        self.counters.record(event, blocks as u64, ns);
+        let kind = match event {
+            Event::DiskWrite => crate::trace::Kind::DiskWrite,
+            _ => crate::trace::Kind::DiskRead,
+        };
+        crate::trace::record(kind, lba, blocks as u64, ns);
+        r
+    }
 }
 
 impl BlockDevice for CountingDevice {
@@ -155,11 +175,7 @@ impl BlockDevice for CountingDevice {
         lba: u64,
         buf: &mut [u8; BLOCK_SIZE],
     ) -> Result<(), hal::block::BlockError> {
-        let start = crate::time::now_ns();
-        let r = self.inner.read_block(lba, buf);
-        let ns = crate::time::now_ns().saturating_sub(start);
-        self.counters.record(Event::DiskRead, 1, ns);
-        r
+        self.measure(Event::DiskRead, lba, 1, |d| d.read_block(lba, buf))
     }
 
     fn write_block(
@@ -167,29 +183,17 @@ impl BlockDevice for CountingDevice {
         lba: u64,
         buf: &[u8; BLOCK_SIZE],
     ) -> Result<(), hal::block::BlockError> {
-        let start = crate::time::now_ns();
-        let r = self.inner.write_block(lba, buf);
-        let ns = crate::time::now_ns().saturating_sub(start);
-        self.counters.record(Event::DiskWrite, 1, ns);
-        r
+        self.measure(Event::DiskWrite, lba, 1, |d| d.write_block(lba, buf))
     }
 
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), hal::block::BlockError> {
-        let start = crate::time::now_ns();
-        let r = self.inner.read_blocks(lba, buf);
-        let ns = crate::time::now_ns().saturating_sub(start);
-        self.counters
-            .record(Event::DiskRead, (buf.len() / BLOCK_SIZE) as u64, ns);
-        r
+        let n = buf.len() / BLOCK_SIZE;
+        self.measure(Event::DiskRead, lba, n, |d| d.read_blocks(lba, buf))
     }
 
     fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), hal::block::BlockError> {
-        let start = crate::time::now_ns();
-        let r = self.inner.write_blocks(lba, buf);
-        let ns = crate::time::now_ns().saturating_sub(start);
-        self.counters
-            .record(Event::DiskWrite, (buf.len() / BLOCK_SIZE) as u64, ns);
-        r
+        let n = buf.len() / BLOCK_SIZE;
+        self.measure(Event::DiskWrite, lba, n, |d| d.write_blocks(lba, buf))
     }
 
     fn flush(&mut self) -> Result<(), hal::block::BlockError> {

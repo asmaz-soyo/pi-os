@@ -332,6 +332,18 @@ impl FileSystem for Procfs {
                     Ok(())
                 },
             })),
+            "/pios/trace" => Ok(Arc::new(SysFile {
+                get: || {
+                    let mut t = crate::trace::render_all();
+                    t.pop(); // SysFile が最後の改行を足す
+                    t
+                },
+                set: |text| {
+                    let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
+                    crate::trace::start(crate::trace::parse_categories(text)?);
+                    Ok(())
+                },
+            })),
             "/pios/resolv.conf" => file(resolv_conf(&crate::net::inet::dns_servers())),
             other if other.starts_with("/pios/net/") => {
                 let name = other["/pios/net/".len()..]
@@ -390,6 +402,7 @@ impl FileSystem for Procfs {
                 entry("tcp", FileKind::Regular),
                 entry("syscalls", FileKind::Regular),
                 entry("counters", FileKind::Regular),
+                entry("trace", FileKind::Regular),
                 entry("unimplemented", FileKind::Regular),
             ]),
             "/sys" => Ok(alloc::vec![entry("net", FileKind::Directory)]),
@@ -569,6 +582,23 @@ mod tests {
         // 書くと 0 から数え直す(echo > /proc/pios/syscalls)
         let f = fs.lookup("/pios/syscalls").unwrap();
         assert_eq!(f.write(0, b"0\n"), Ok(2));
+    }
+
+    #[test]
+    fn the_trace_is_switched_by_writing_category_names() {
+        let fs = Procfs::new();
+        assert!(
+            fs.readdir("/pios")
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "trace")
+        );
+        let f = fs.lookup("/pios/trace").unwrap();
+        assert_eq!(f.write(0, b"bogus\n"), Err(Errno::EINVAL));
+        assert_eq!(f.write(0, b"irq\n"), Ok(4));
+        assert!(read_all(&fs, "/pios/trace").starts_with("# categories: irq\n"));
+        assert_eq!(f.write(0, b"off\n"), Ok(4));
+        assert!(read_all(&fs, "/pios/trace").starts_with("# categories: (off)\n"));
     }
 
     #[test]

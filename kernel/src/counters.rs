@@ -101,12 +101,19 @@ impl Default for Counters {
     }
 }
 
-/// `f` を実行し、成功したら(true を返したら)かかった時間を `e` に足す
-pub fn timed(e: Event, f: impl FnOnce() -> bool) -> bool {
+/// フォールトの処理 `f` を実行し、成功したら(true を返したら)かかった時間を `e` に足す。
+/// トレースにも、アドレス `va` と一緒に残す
+pub fn timed(e: Event, va: u64, f: impl FnOnce() -> bool) -> bool {
     let start = crate::time::now_ns();
     let ok = f();
     if ok {
-        COUNTERS.record(e, 1, crate::time::now_ns().saturating_sub(start));
+        let ns = crate::time::now_ns().saturating_sub(start);
+        COUNTERS.record(e, 1, ns);
+        let kind = match e {
+            Event::CowFault => crate::trace::Kind::CowFault,
+            _ => crate::trace::Kind::PageFault,
+        };
+        crate::trace::record(kind, va, 0, ns);
     }
     ok
 }

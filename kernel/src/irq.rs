@@ -65,6 +65,7 @@ impl IrqTable {
             match handler {
                 Some((handler, _)) => {
                     self.counts[irq as usize].fetch_add(1, Ordering::Relaxed);
+                    crate::trace::record(crate::trace::Kind::Irq, irq as u64, 0, 0);
                     handler()
                 }
                 None => {

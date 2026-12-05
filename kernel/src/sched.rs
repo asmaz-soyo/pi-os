@@ -349,6 +349,8 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
                     cur_task.state = State::Ready;
                 }
                 cur_task.cpu.switch_out(now);
+                // スケジューラのロックの中なので、タスクの番号は自分で渡す
+                crate::trace::record_as(cur, crate::trace::Kind::Switch, next as u64, 0, 0);
                 let from: *mut SavedContext = &mut cur_task.ctx;
                 let next_task = s.tasks.get_mut(&next).expect("queued task");
                 next_task.state = State::Running;

@@ -1,0 +1,356 @@
+//! イベントトレース:カーネルの出来事を、時刻の順にリングバッファへ残す。
+//!
+//! `echo syscall sched > /proc/pios/trace` で種類を選んで始め(前の記録は消す)、
+//! `cat /proc/pios/trace` で読む。`echo off > /proc/pios/trace` で止める(記録は残る)。
+//! 止まっている間の記録の呼び出しは、アトミックな数を 1 つ読むだけで帰る。
+//! バッファはヒープでなく静的な領域にあり、いっぱいになったら古いものから上書きする。
+
+use crate::sync::SpinLock;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// 種類(カテゴリ)のビット
+pub const SYSCALL: u32 = 1 << 0;
+pub const SCHED: u32 = 1 << 1;
+pub const IRQ: u32 = 1 << 2;
+pub const FAULT: u32 = 1 << 3;
+pub const DISK: u32 = 1 << 4;
+pub const ALL: u32 = SYSCALL | SCHED | IRQ | FAULT | DISK;
+
+const NAMES: [(u32, &str); 5] = [
+    (SYSCALL, "syscall"),
+    (SCHED, "sched"),
+    (IRQ, "irq"),
+    (FAULT, "fault"),
+    (DISK, "disk"),
+];
+
+/// 出来事の種類。a, b, c の意味は種類ごとに違う
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// システムコール:a = 番号、b = 戻り値、c = かかったナノ秒
+    Syscall,
+    /// タスクの切り替え:a = 次のタスク
+    Switch,
+    /// 割り込み:a = 番号
+    Irq,
+    /// 触ったら用意するページ:a = アドレス、c = ナノ秒
+    PageFault,
+    /// コピーオンライト:a = アドレス、c = ナノ秒
+    CowFault,
+    /// ディスクの読み込み:a = セクタの番号、b = セクタ数、c = ナノ秒
+    DiskRead,
+    /// ディスクの書き込み:a, b, c は読み込みと同じ
+    DiskWrite,
+}
+
+impl Kind {
+    fn category(self) -> u32 {
+        match self {
+            Kind::Syscall => SYSCALL,
+            Kind::Switch => SCHED,
+            Kind::Irq => IRQ,
+            Kind::PageFault | Kind::CowFault => FAULT,
+            Kind::DiskRead | Kind::DiskWrite => DISK,
+        }
+    }
+}
+
+/// 1 つの記録
+#[derive(Debug, Clone, Copy)]
+pub struct Entry {
+    /// 起動からのナノ秒
+    t: u64,
+    /// どのタスクで起きたか
+    tid: u32,
+    kind: Kind,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+impl Entry {
+    const EMPTY: Entry = Entry::new(0, 0, Kind::Irq, 0, 0, 0);
+
+    pub const fn new(t: u64, tid: u32, kind: Kind, a: u64, b: u64, c: u64) -> Self {
+        Self {
+            t,
+            tid,
+            kind,
+            a,
+            b,
+            c,
+        }
+    }
+
+    fn write(&self, out: &mut String, name_of: &impl Fn(u64) -> Option<&'static str>) {
+        let us = |ns: u64| ns / 1_000;
+        let _ = write!(
+            out,
+            "{}.{:06} {} ",
+            self.t / 1_000_000_000,
+            self.t % 1_000_000_000 / 1_000,
+            self.tid
+        );
+        let _ = match self.kind {
+            Kind::Syscall => {
+                let _ = match name_of(self.a) {
+                    Some(n) => write!(out, "syscall {n}"),
+                    None => write!(out, "syscall {}", self.a),
+                };
+                writeln!(out, " = {} ({}us)", self.b as i64, us(self.c))
+            }
+            Kind::Switch => writeln!(out, "switch -> {}", self.a),
+            Kind::Irq => writeln!(out, "irq {}", self.a),
+            Kind::PageFault => writeln!(out, "page_fault {:#x} ({}us)", self.a, us(self.c)),
+            Kind::CowFault => writeln!(out, "cow_fault {:#x} ({}us)", self.a, us(self.c)),
+            Kind::DiskRead => writeln!(
+                out,
+                "disk_read lba {} x{} ({}us)",
+                self.a,
+                self.b,
+                us(self.c)
+            ),
+            Kind::DiskWrite => writeln!(
+                out,
+                "disk_write lba {} x{} ({}us)",
+                self.a,
+                self.b,
+                us(self.c)
+            ),
+        };
+    }
+}
+
+/// `N` 個の記録を持つリングバッファ
+pub struct Ring<const N: usize> {
+    entries: [Entry; N],
+    /// これまでに入れた数(次に書く場所は pushed % N)
+    pushed: u64,
+    /// 記録する種類
+    categories: u32,
+}
+
+impl<const N: usize> Ring<N> {
+    pub const fn new() -> Self {
+        Self {
+            entries: [Entry::EMPTY; N],
+            pushed: 0,
+            categories: 0,
+        }
+    }
+
+    /// 前の記録を消して、`categories` の記録を始める(0 なら止める)
+    pub fn start(&mut self, categories: u32) {
+        self.pushed = 0;
+        self.categories = categories;
+    }
+
+    pub fn push(&mut self, e: Entry) {
+        if self.categories & e.kind.category() == 0 {
+            return;
+        }
+        self.entries[(self.pushed % N as u64) as usize] = e;
+        self.pushed += 1;
+    }
+
+    /// 古い順に並べた記録と、上書きで失った数
+    fn snapshot(&self) -> (Vec<Entry>, u64) {
+        let n = (self.pushed as usize).min(N);
+        let first = self.pushed - n as u64;
+        let v = (first..self.pushed)
+            .map(|i| self.entries[(i % N as u64) as usize])
+            .collect();
+        (v, first)
+    }
+
+    pub fn render(&self, name_of: impl Fn(u64) -> Option<&'static str>) -> String {
+        let (entries, lost) = self.snapshot();
+        render(self.categories, &entries, lost, name_of)
+    }
+}
+
+impl<const N: usize> Default for Ring<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn render(
+    categories: u32,
+    entries: &[Entry],
+    lost: u64,
+    name_of: impl Fn(u64) -> Option<&'static str>,
+) -> String {
+    let mut out = String::from("# categories:");
+    if categories == 0 {
+        out += " (off)";
+    }
+    for (bit, name) in NAMES {
+        if categories & bit != 0 {
+            out.push(' ');
+            out += name;
+        }
+    }
+    out.push('\n');
+    if lost > 0 {
+        let _ = writeln!(out, "# lost {lost}");
+    }
+    out += "# time_s tid event\n";
+    for e in entries {
+        e.write(&mut out, &name_of);
+    }
+    out
+}
+
+/// "syscall sched" のような単語の並びを、種類のビットにする。"off" と "0" は止める
+pub fn parse_categories(text: &str) -> Result<u32, crate::Errno> {
+    let mut bits = 0;
+    for word in text.split_whitespace() {
+        bits |= match word {
+            "all" => ALL,
+            "off" | "0" => 0,
+            w => NAMES
+                .iter()
+                .find(|(_, n)| *n == w)
+                .map(|(b, _)| *b)
+                .ok_or(crate::Errno::EINVAL)?,
+        };
+    }
+    Ok(bits)
+}
+
+/// 記録の数(1 つ 48 バイトで 96KB)
+const CAPACITY: usize = 2048;
+
+static RING: SpinLock<Ring<CAPACITY>> = SpinLock::new(Ring::new());
+/// RING の categories の写し(止まっているときにロックを取らないため)
+static ENABLED: AtomicU32 = AtomicU32::new(0);
+
+/// `kind` の種類を記録しているか
+pub fn enabled(kind: Kind) -> bool {
+    ENABLED.load(Ordering::Relaxed) & kind.category() != 0
+}
+
+/// 今のタスクの出来事として記録する(スケジューラのロックを持っているときは `record_as`)
+pub fn record(kind: Kind, a: u64, b: u64, c: u64) {
+    if enabled(kind) {
+        record_as(crate::sched::current(), kind, a, b, c);
+    }
+}
+
+/// タスク `tid` の出来事として記録する
+pub fn record_as(tid: u32, kind: Kind, a: u64, b: u64, c: u64) {
+    if enabled(kind) {
+        let t = crate::time::now_ns();
+        // 割り込みの中からも書くので、割り込みを止めてロックする
+        RING.lock_irqsave().push(Entry::new(t, tid, kind, a, b, c));
+    }
+}
+
+/// 前の記録を消して `categories` を記録し始める(0 なら止める。記録は読める)
+pub fn start(categories: u32) {
+    let mut ring = RING.lock_irqsave();
+    if categories == 0 {
+        ring.categories = 0;
+    } else {
+        ring.start(categories);
+    }
+    ENABLED.store(categories, Ordering::Relaxed);
+}
+
+/// /proc/pios/trace の中身
+pub fn render_all() -> String {
+    // ロックの中では写すだけにして、文字にするのは外で(割り込みを長く止めない)
+    let (entries, lost, categories) = {
+        let ring = RING.lock_irqsave();
+        let (e, l) = ring.snapshot();
+        (e, l, ring.categories)
+    };
+    render(categories, &entries, lost, |nr| {
+        crate::syscall::lookup(nr).map(|s| s.name)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring() -> Ring<4> {
+        Ring::new()
+    }
+
+    #[test]
+    fn only_enabled_categories_are_recorded() {
+        let mut r = ring();
+        r.push(Entry::new(1_000, 7, Kind::Irq, 30, 0, 0)); // まだ何も選んでいない:捨てる
+        r.start(SCHED | IRQ);
+        r.push(Entry::new(2_000, 7, Kind::Irq, 30, 0, 0));
+        r.push(Entry::new(3_000, 7, Kind::Syscall, 63, 5, 1_500)); // 選んでいない
+        r.push(Entry::new(4_000, 7, Kind::Switch, 9, 0, 0));
+        let lines = r.render(|_| None);
+        assert_eq!(
+            lines,
+            "# categories: sched irq\n\
+             # time_s tid event\n\
+             0.000002 7 irq 30\n\
+             0.000004 7 switch -> 9\n"
+        );
+    }
+
+    #[test]
+    fn a_full_ring_overwrites_the_oldest_and_counts_the_lost() {
+        let mut r = ring();
+        r.start(IRQ);
+        for i in 0..6 {
+            r.push(Entry::new(i * 1_000_000, 1, Kind::Irq, i, 0, 0));
+        }
+        let text = r.render(|_| None);
+        assert!(text.contains("# lost 2\n"), "{text}");
+        assert!(!text.contains(" irq 1\n"), "古い 0 と 1 は消えた:{text}");
+        assert!(
+            text.ends_with(
+                "0.002000 1 irq 2\n0.003000 1 irq 3\n0.004000 1 irq 4\n0.005000 1 irq 5\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn each_kind_has_a_readable_line() {
+        let mut r = ring();
+        r.start(ALL);
+        r.push(Entry::new(0, 3, Kind::Syscall, 56, (-2i64) as u64, 12_000));
+        r.push(Entry::new(0, 3, Kind::PageFault, 0x4000_1000, 0, 2_000));
+        r.push(Entry::new(0, 3, Kind::CowFault, 0x4000_2000, 0, 3_000));
+        r.push(Entry::new(0, 3, Kind::DiskRead, 100, 8, 250_000));
+        let text = r.render(|nr| (nr == 56).then_some("openat"));
+        assert!(
+            text.contains("0.000000 3 syscall openat = -2 (12us)\n"),
+            "{text}"
+        );
+        assert!(text.contains("3 page_fault 0x40001000 (2us)\n"), "{text}");
+        assert!(text.contains("3 cow_fault 0x40002000 (3us)\n"), "{text}");
+        assert!(text.contains("3 disk_read lba 100 x8 (250us)\n"), "{text}");
+    }
+
+    #[test]
+    fn categories_are_parsed_from_words() {
+        assert_eq!(parse_categories("syscall sched\n"), Ok(SYSCALL | SCHED));
+        assert_eq!(parse_categories("all"), Ok(ALL));
+        assert_eq!(parse_categories("off"), Ok(0));
+        assert_eq!(parse_categories("0"), Ok(0));
+        assert_eq!(parse_categories("bogus"), Err(crate::Errno::EINVAL));
+    }
+
+    #[test]
+    fn starting_again_clears_the_old_records() {
+        let mut r = ring();
+        r.start(IRQ);
+        r.push(Entry::new(0, 1, Kind::Irq, 5, 0, 0));
+        r.start(IRQ);
+        assert!(!r.render(|_| None).contains("irq 5"));
+    }
+}

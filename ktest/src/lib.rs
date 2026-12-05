@@ -345,6 +345,20 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn proc_trace_records_the_chosen_kinds_of_events() {
+            // システムコールと切り替えを記録して子のプログラムを動かし、止めてから読む
+            let script = b"echo syscall sched fault > /proc/pios/trace; ls -l /usr > /dev/null; echo off > /proc/pios/trace
+                cat /proc/pios/trace > /tmp/trace
+                grep -q '^# categories: (off)' /tmp/trace || exit 1
+                grep -q ' syscall execve = 0 ' /tmp/trace || exit 2
+                grep -q ' switch -> ' /tmp/trace || exit 3
+                grep -q ' page_fault 0x' /tmp/trace || exit 4
+                ! grep -q ' irq ' /tmp/trace";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn proc_counters_show_page_faults_and_disk_reads() {
             // 数え直してからプログラムを動かす:ページフォールトが増える。ディスクがあれば
             // (qemu-virt。raspi3 のルートはメモリの中)、ディスクの読み込みも増える

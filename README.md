@@ -50,6 +50,7 @@ init: /bin/sh exited with status 0
 | システムコールごとの回数と時間(`strace -c` のような表) | `echo > /proc/pios/syscalls` で数え直し、動かしてから `cat /proc/pios/syscalls` |
 | CPU 時間(ユーザーとカーネル、子の分も) | `time python3 -c 'print(1)'` |
 | ページフォールトとディスクの読み書きの回数と時間 | `echo > /proc/pios/counters` で数え直し、動かしてから `cat /proc/pios/counters` |
+| イベントトレース(システムコール、切り替え、割り込み、フォールト、ディスク) | `echo syscall disk > /proc/pios/trace` で始め、`echo off > /proc/pios/trace` で止めて `cat /proc/pios/trace` |
 | 眠っているか(待ち行列) | `cat /proc/<番号>/status` の `State` |
 | スレッド(pthread、Rust) | `threads`、`rthreads` |
 | シグナル | `signals`、`sigwait`、`sleep 30 & kill $!`、`sleep 1 & wait $!` |
