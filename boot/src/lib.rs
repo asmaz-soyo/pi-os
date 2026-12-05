@@ -259,8 +259,8 @@ fn init_scheduler() {
         free_stack: free_kernel_stack,
         before_switch: user::switch_address_space,
         kick: arch_aarch64::cpu::send_event,
-        idle_wait: idle_wait,
-        resched_cpu: resched_cpu,
+        idle_wait,
+        resched_cpu,
     });
 }
 
