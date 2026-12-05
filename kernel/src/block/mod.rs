@@ -7,6 +7,7 @@ pub mod mbr;
 pub mod ramdisk;
 
 use crate::Errno;
+use crate::counters::{Counters, Event};
 use crate::fs::vfs::{File, FileKind, Stat};
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
@@ -129,6 +130,74 @@ impl BlockDevice for PartitionDevice {
 
     fn flush_older(&mut self, age_ns: u64) -> Result<(), hal::block::BlockError> {
         self.disk.lock().flush_older(age_ns)
+    }
+}
+
+/// 本当のデバイスの読み書きの回数、セクタ数、時間を数える(キャッシュの下に置く)
+pub struct CountingDevice {
+    inner: Box<dyn BlockDevice>,
+    counters: &'static Counters,
+}
+
+impl CountingDevice {
+    pub fn new(inner: Box<dyn BlockDevice>, counters: &'static Counters) -> Self {
+        Self { inner, counters }
+    }
+}
+
+impl BlockDevice for CountingDevice {
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+
+    fn read_block(
+        &mut self,
+        lba: u64,
+        buf: &mut [u8; BLOCK_SIZE],
+    ) -> Result<(), hal::block::BlockError> {
+        let start = crate::time::now_ns();
+        let r = self.inner.read_block(lba, buf);
+        let ns = crate::time::now_ns().saturating_sub(start);
+        self.counters.record(Event::DiskRead, 1, ns);
+        r
+    }
+
+    fn write_block(
+        &mut self,
+        lba: u64,
+        buf: &[u8; BLOCK_SIZE],
+    ) -> Result<(), hal::block::BlockError> {
+        let start = crate::time::now_ns();
+        let r = self.inner.write_block(lba, buf);
+        let ns = crate::time::now_ns().saturating_sub(start);
+        self.counters.record(Event::DiskWrite, 1, ns);
+        r
+    }
+
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), hal::block::BlockError> {
+        let start = crate::time::now_ns();
+        let r = self.inner.read_blocks(lba, buf);
+        let ns = crate::time::now_ns().saturating_sub(start);
+        self.counters
+            .record(Event::DiskRead, (buf.len() / BLOCK_SIZE) as u64, ns);
+        r
+    }
+
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), hal::block::BlockError> {
+        let start = crate::time::now_ns();
+        let r = self.inner.write_blocks(lba, buf);
+        let ns = crate::time::now_ns().saturating_sub(start);
+        self.counters
+            .record(Event::DiskWrite, (buf.len() / BLOCK_SIZE) as u64, ns);
+        r
+    }
+
+    fn flush(&mut self) -> Result<(), hal::block::BlockError> {
+        self.inner.flush()
+    }
+
+    fn flush_older(&mut self, age_ns: u64) -> Result<(), hal::block::BlockError> {
+        self.inner.flush_older(age_ns)
     }
 }
 
@@ -276,5 +345,29 @@ mod partition_tests {
         part.read_block(0, &mut buf).unwrap();
         assert_eq!(buf[0], 42);
         assert_eq!(part.read_block(4, &mut buf), Err(BlockError::OutOfRange));
+    }
+}
+
+#[cfg(test)]
+mod counting_tests {
+    use super::*;
+    use crate::counters::{Counters, Event};
+    use alloc::boxed::Box;
+    use hal::block::BlockDevice;
+
+    static C: Counters = Counters::new();
+
+    #[test]
+    fn a_counting_device_records_requests_and_sectors() {
+        let mut dev = CountingDevice::new(Box::new(ramdisk::RamDisk::new(16)), &C);
+        let mut buf = [0u8; 4 * BLOCK_SIZE];
+        dev.read_blocks(0, &mut buf).unwrap();
+        let mut one = [0u8; BLOCK_SIZE];
+        dev.read_block(5, &mut one).unwrap();
+        dev.write_block(5, &one).unwrap();
+        assert_eq!(C.get(Event::DiskRead).0, 2, "2 回の読み込み");
+        assert_eq!(C.get(Event::DiskRead).1, 5, "5 セクタ");
+        assert_eq!(C.get(Event::DiskWrite).0, 1);
+        assert_eq!(dev.block_count(), 16);
     }
 }

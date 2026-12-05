@@ -136,12 +136,16 @@ impl UserMemory {
 
     /// ユーザーが触って翻訳のフォールトになった(触ったら用意するページなら用意して true)
     pub fn page_fault(&mut self, va: VirtAddr, write: bool) -> bool {
-        self.inner.lock().page_fault(va, write)
+        crate::counters::timed(crate::counters::Event::PageFault, || {
+            self.inner.lock().page_fault(va, write)
+        })
     }
 
     /// ユーザーの書き込みが権限のフォールトになった(コピーオンライトなら写して true)
     pub fn write_fault(&mut self, va: VirtAddr) -> bool {
-        self.inner.lock().write_fault(va)
+        crate::counters::timed(crate::counters::Event::CowFault, || {
+            self.inner.lock().write_fault(va)
+        })
     }
 
     pub fn is_mapped(&self, va: VirtAddr) -> bool {
@@ -1058,5 +1062,15 @@ pub(crate) mod tests {
         assert_eq!(phys.live_frames(), 2);
         assert!(!mem.is_mapped(VirtAddr(0x40_1000)));
         assert!(mem.is_mapped(VirtAddr(0x40_2000)));
+    }
+
+    #[test]
+    fn faults_are_counted() {
+        use crate::counters::{COUNTERS, Event};
+        let (mut mem, _) = memory();
+        let before = COUNTERS.get(Event::PageFault).0;
+        mem.map_lazy(A, PAGE_SIZE, MapFlags::USER_RW).unwrap();
+        assert!(mem.page_fault(A, true));
+        assert!(COUNTERS.get(Event::PageFault).0 > before);
     }
 }

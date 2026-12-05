@@ -8,6 +8,7 @@ extern crate std;
 
 pub mod block;
 pub mod console;
+pub mod counters;
 pub mod cputime;
 pub mod cred;
 pub mod errno;

@@ -290,6 +290,11 @@ fn probe_blk(pa: usize, letter: u8) -> bool {
     kernel::println!("virtio-blk: /dev/{name}, {} sectors", dev.capacity());
     // 最近使った 256 セクタ(128KB)をメモリに残す。書き込みは sync するときと、
     // そのセクタを捨てるときにディスクへ(write-back)
+    // キャッシュの下で、本当のデバイスの読み書きを数える(/proc/pios/counters)
+    let dev = kernel::block::CountingDevice::new(
+        alloc::boxed::Box::new(dev),
+        &kernel::counters::COUNTERS,
+    );
     let cached = kernel::block::cache::CachedDevice::write_back(alloc::boxed::Box::new(dev), 256);
     kernel::block::register(&name, kernel::block::shared(alloc::boxed::Box::new(cached)));
     true

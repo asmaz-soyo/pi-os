@@ -321,6 +321,17 @@ impl FileSystem for Procfs {
                     Ok(())
                 },
             })),
+            "/pios/counters" => Ok(Arc::new(SysFile {
+                get: || {
+                    let mut t = crate::counters::COUNTERS.render();
+                    t.pop(); // SysFile が最後の改行を足す
+                    t
+                },
+                set: |_| {
+                    crate::counters::COUNTERS.reset();
+                    Ok(())
+                },
+            })),
             "/pios/resolv.conf" => file(resolv_conf(&crate::net::inet::dns_servers())),
             other if other.starts_with("/pios/net/") => {
                 let name = other["/pios/net/".len()..]
@@ -378,6 +389,7 @@ impl FileSystem for Procfs {
                 entry("resolv.conf", FileKind::Regular),
                 entry("tcp", FileKind::Regular),
                 entry("syscalls", FileKind::Regular),
+                entry("counters", FileKind::Regular),
                 entry("unimplemented", FileKind::Regular),
             ]),
             "/sys" => Ok(alloc::vec![entry("net", FileKind::Directory)]),

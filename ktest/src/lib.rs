@@ -345,6 +345,18 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn proc_counters_show_page_faults_and_disk_reads() {
+            // 数え直してからプログラムを動かす:ページフォールトが増える。ディスクがあれば
+            // (qemu-virt。raspi3 のルートはメモリの中)、ディスクの読み込みも増える
+            let script = b"echo 0 > /proc/pios/counters; ls /usr > /dev/null
+                set -- $(grep '^page_fault' /proc/pios/counters); test $2 -gt 0 || exit 1
+                test -e /dev/vda || exit 0
+                set -- $(grep '^disk_read' /proc/pios/counters); test $2 -gt 0 && test $3 -gt 0";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn time_reports_the_cpu_time_of_a_command_and_its_children() {
             // BusyBox の time は wait4 の rusage を読む。子の sh が回った時間がユーザー時間に出る
             let script = b"time -p sh -c 'i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done' 2> /tmp/t
