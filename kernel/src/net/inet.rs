@@ -1,4 +1,8 @@
-//! AF_INET:IPv4 の TCP と UDP のソケット(中身は smoltcp)。
+//! AF_INET と AF_INET6:IPv4 と IPv6 の TCP と UDP のソケット(中身は smoltcp)。
+//!
+//! 2 つのファミリーは同じソケットの実装を使い、違うのはアドレスの形(sockaddr_in は 16 バイト、
+//! sockaddr_in6 は 28 バイト)だけ。AF_INET6 のソケットは Linux と同じくデュアルスタックで、
+//! `[::]` で待つと IPv4 の接続も受け、IPv4 の相手は `::ffff:a.b.c.d`(IPv4 を写したアドレス)に見える。
 //!
 //! インターフェースは何本でも持てる。0 番はループバック(127.0.0.0/8)、そのあとに
 //! `attach` で足したもの(eth0 など)。smoltcp のソケットはインターフェースごとの SocketSet に入るので、
@@ -45,9 +49,83 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 /// アドレスの型(インターフェースの設定と問い合わせで使う。smoltcp のものをそのまま見せる)
-pub use smoltcp::wire::{IpCidr, Ipv4Address};
+pub use smoltcp::wire::{IpCidr, Ipv4Address, Ipv6Address};
 
 const AF_INET: u16 = super::AF_INET as u16;
+const AF_INET6: u16 = super::AF_INET6 as u16;
+
+/// ソケットのアドレスの形
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// sockaddr_in(IPv4 だけ)
+    V4,
+    /// sockaddr_in6(IPv6 と、IPv4 を写したアドレス)
+    V6,
+}
+
+impl Family {
+    /// sockaddr_in / sockaddr_in6 を読む。IPv4 を写したアドレス(::ffff:a.b.c.d)は IPv4 にする
+    fn parse(self, raw: &[u8]) -> Result<IpEndpoint, Errno> {
+        let family = raw
+            .get(..2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .ok_or(Errno::EINVAL)?;
+        match self {
+            Family::V4 if family == AF_INET => {
+                if raw.len() < 16 {
+                    return Err(Errno::EINVAL);
+                }
+                let port = u16::from_be_bytes([raw[2], raw[3]]);
+                let ip = Ipv4Address::new(raw[4], raw[5], raw[6], raw[7]);
+                Ok(IpEndpoint::new(IpAddress::Ipv4(ip), port))
+            }
+            Family::V6 if family == AF_INET6 => {
+                if raw.len() < 24 {
+                    return Err(Errno::EINVAL);
+                }
+                let port = u16::from_be_bytes([raw[2], raw[3]]);
+                let octets: [u8; 16] = raw[8..24].try_into().expect("16 bytes");
+                let ip = Ipv6Address::from_octets(octets);
+                let addr = match ip.to_ipv4_mapped() {
+                    Some(v4) => IpAddress::Ipv4(v4),
+                    None => IpAddress::Ipv6(ip),
+                };
+                Ok(IpEndpoint::new(addr, port))
+            }
+            _ => Err(Errno::EAFNOSUPPORT),
+        }
+    }
+
+    /// sockaddr_in(16 バイト)か sockaddr_in6(28 バイト)にする
+    fn to_bytes(self, ep: IpEndpoint) -> Vec<u8> {
+        match self {
+            Family::V4 => {
+                let mut b = vec![0u8; 16];
+                b[..2].copy_from_slice(&AF_INET.to_le_bytes());
+                b[2..4].copy_from_slice(&ep.port.to_be_bytes());
+                let ip = match ep.addr {
+                    IpAddress::Ipv4(ip) => ip,
+                    IpAddress::Ipv6(ip) => ip.to_ipv4_mapped().unwrap_or(Ipv4Address::UNSPECIFIED),
+                };
+                b[4..8].copy_from_slice(&ip.octets());
+                b
+            }
+            Family::V6 => {
+                let mut b = vec![0u8; 28];
+                b[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+                b[2..4].copy_from_slice(&ep.port.to_be_bytes());
+                let ip = match ep.addr {
+                    // まだ決まっていない(bind していない)なら ::
+                    IpAddress::Ipv4(ip) if ip.is_unspecified() => Ipv6Address::UNSPECIFIED,
+                    IpAddress::Ipv4(ip) => ip.to_ipv6_mapped(),
+                    IpAddress::Ipv6(ip) => ip,
+                };
+                b[8..24].copy_from_slice(&ip.octets());
+                b
+            }
+        }
+    }
+}
 /// 1 本のソケットの送り・受けのバッファの大きさ
 const BUFFER: usize = 16 * 1024;
 /// 待ち受けで待たせておくソケットの数の上限
@@ -115,15 +193,20 @@ fn seed() -> u64 {
 }
 
 fn is_loopback(addr: IpAddress) -> bool {
-    let IpAddress::Ipv4(ip) = addr;
-    ip.octets()[0] == 127
+    match addr {
+        IpAddress::Ipv4(ip) => ip.octets()[0] == 127,
+        IpAddress::Ipv6(ip) => ip.is_loopback(),
+    }
 }
 
 impl Net {
     fn new() -> Self {
         let lo = Stack::new(
             Box::new(super::loopback::Loopback::new()),
-            &[IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8)],
+            &[
+                IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8),
+                IpCidr::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), 128),
+            ],
             seed(),
             crate::time::now_ns(),
         );
@@ -266,7 +349,7 @@ impl Net {
             return Ok(i);
         }
         others()
-            .find(|(_, s)| s.has_default_route())
+            .find(|(_, s)| s.has_default_route(matches!(dst, IpAddress::Ipv6(_))))
             .map(|(i, _)| i)
             .ok_or(Errno::ENETUNREACH)
     }
@@ -369,12 +452,17 @@ fn ipv4_packet(src: Ipv4Address, dst: Ipv4Address, tcp: &[u8]) -> Vec<u8> {
     p
 }
 
-fn endpoint(ep: IpEndpoint) -> Endpoint {
-    let IpAddress::Ipv4(addr) = ep.addr;
-    Endpoint {
+/// 自作の TCP の端点にする。自作の TCP は IPv4 だけ(`::` は 0.0.0.0 として待つ)
+fn endpoint(ep: IpEndpoint) -> Result<Endpoint, Errno> {
+    let addr = match ep.addr {
+        IpAddress::Ipv4(addr) => addr,
+        IpAddress::Ipv6(ip) if ip.is_unspecified() => Ipv4Address::UNSPECIFIED,
+        IpAddress::Ipv6(_) => return Err(Errno::EAFNOSUPPORT),
+    };
+    Ok(Endpoint {
         addr,
         port: ep.port,
-    }
+    })
 }
 
 fn ip_endpoint(ep: Endpoint) -> IpEndpoint {
@@ -527,7 +615,11 @@ pub fn attach(
 ) -> usize {
     let mut guard = NET.lock();
     let net = guard.get_or_insert_with(Net::new);
-    let addrs: Vec<IpCidr> = addr.into_iter().collect();
+    let mut addrs: Vec<IpCidr> = addr.into_iter().collect();
+    // IPv6 のリンクローカルアドレス(MAC から作る)。SLAAC はこれでルーターに問い合わせる
+    if dev.link_type() == hal::net::LinkType::Ethernet {
+        addrs.push(IpCidr::new(IpAddress::Ipv6(link_local(dev.mac())), 64));
+    }
     let mut stack = Stack::new(dev, &addrs, seed(), crate::time::now_ns());
     if let Some(gw) = gateway {
         let _ = stack.iface.routes_mut().add_default_ipv4_route(gw);
@@ -599,6 +691,31 @@ pub fn dns_servers() -> Vec<Ipv4Address> {
     all
 }
 
+/// MAC アドレスから作る IPv6 のリンクローカルアドレス(fe80::、EUI-64:真ん中に ff:fe を入れ、
+/// 先頭のバイトの「世界で 1 つ」のビットを反転する。RFC 4291 付録 A)
+pub fn link_local(mac: [u8; 6]) -> Ipv6Address {
+    let mut o = [0u8; 16];
+    o[0] = 0xfe;
+    o[1] = 0x80;
+    o[8..11].copy_from_slice(&[mac[0] ^ 0x02, mac[1], mac[2]]);
+    o[11..13].copy_from_slice(&[0xff, 0xfe]);
+    o[13..16].copy_from_slice(&mac[3..6]);
+    Ipv6Address::from_octets(o)
+}
+
+/// インターフェース `iface` の IPv6 アドレス(リンクローカルでないもの。SLAAC でもらう)
+pub fn ipv6_of(iface: usize) -> Option<Ipv6Address> {
+    NET.lock()
+        .as_ref()
+        .and_then(|n| n.stacks.get(iface))
+        .and_then(|s| {
+            s.iface.ip_addrs().iter().find_map(|c| match c.address() {
+                IpAddress::Ipv6(a) if !a.is_unicast_link_local() && !a.is_loopback() => Some(a),
+                _ => None,
+            })
+        })
+}
+
 /// インターフェース `iface` の IPv4 アドレス
 pub fn ipv4_of(iface: usize) -> Option<Ipv4Address> {
     NET.lock()
@@ -629,7 +746,11 @@ fn wait<R>(
     wait_event_intr(&[&NET_WQ], || with(&mut f))?
 }
 
-pub struct Inet;
+/// AF_INET と AF_INET6
+pub struct Inet(Family);
+
+pub static INET: Inet = Inet(Family::V4);
+pub static INET6: Inet = Inet(Family::V6);
 
 impl ProtocolFamily for Inet {
     fn socket(&self, ty: u32, protocol: u32) -> Result<Arc<dyn File>, Errno> {
@@ -638,11 +759,13 @@ impl ProtocolFamily for Inet {
         let (kind, _) = split_type(ty)?;
         match (kind, protocol) {
             (SOCK_STREAM, 0 | IPPROTO_TCP | IPPROTO_OWN_TCP) => Ok(Arc::new(InetSocket {
+                family: self.0,
                 state: SpinLock::new(State::Idle { local: None }),
                 options: Options::default(),
                 own: protocol == IPPROTO_OWN_TCP || default_tcp() == "own",
             })),
             (SOCK_DGRAM, 0 | IPPROTO_UDP) => Ok(Arc::new(UdpSocket {
+                family: self.0,
                 state: SpinLock::new(UdpState::default()),
                 options: Options::default(),
             })),
@@ -650,29 +773,6 @@ impl ProtocolFamily for Inet {
             _ => Err(Errno::ESOCKTNOSUPPORT),
         }
     }
-}
-
-/// sockaddr_in を読む
-fn parse(raw: &[u8]) -> Result<IpEndpoint, Errno> {
-    if raw.len() < 16 {
-        return Err(Errno::EINVAL);
-    }
-    if u16::from_le_bytes([raw[0], raw[1]]) != AF_INET {
-        return Err(Errno::EAFNOSUPPORT);
-    }
-    let port = u16::from_be_bytes([raw[2], raw[3]]);
-    let ip = Ipv4Address::new(raw[4], raw[5], raw[6], raw[7]);
-    Ok(IpEndpoint::new(IpAddress::Ipv4(ip), port))
-}
-
-/// sockaddr_in にする(16 バイト)
-fn to_bytes(ep: IpEndpoint) -> Vec<u8> {
-    let mut b = vec![0u8; 16];
-    b[..2].copy_from_slice(&AF_INET.to_le_bytes());
-    b[2..4].copy_from_slice(&ep.port.to_be_bytes());
-    let IpAddress::Ipv4(ip) = ep.addr;
-    b[4..8].copy_from_slice(&ip.octets());
-    b
 }
 
 fn unspecified() -> IpEndpoint {
@@ -695,6 +795,7 @@ enum State {
 }
 
 pub struct InetSocket {
+    family: Family,
     state: SpinLock<State>,
     options: Options,
     /// 自作の TCP を使う
@@ -733,7 +834,7 @@ impl Socket for InetSocket {
     }
 
     fn bind(&self, _ns: &mut dyn Namespace, raw: &[u8]) -> Result<(), Errno> {
-        let mut ep = parse(raw)?;
+        let mut ep = self.family.parse(raw)?;
         let mut state = self.state.lock();
         if !matches!(*state, State::Idle { local: None }) {
             return Err(Errno::EINVAL);
@@ -767,7 +868,7 @@ impl Socket for InetSocket {
             };
             let ifaces = net.ifaces_for(local.addr)?;
             if self.own {
-                return Ok((local, Listen::Own(net.own.listen(endpoint(local), n))));
+                return Ok((local, Listen::Own(net.own.listen(endpoint(local)?, n))));
             }
             let mut pending = Vec::new();
             for iface in ifaces {
@@ -811,6 +912,7 @@ impl Socket for InetSocket {
                 }
             };
             let file: Arc<dyn File> = Arc::new(InetSocket {
+                family: self.family,
                 state: SpinLock::new(State::Connected {
                     handle,
                     local: me,
@@ -821,12 +923,12 @@ impl Socket for InetSocket {
                 options: Options::default(),
                 own: self.own,
             });
-            Some(Ok((file, to_bytes(peer))))
+            Some(Ok((file, self.family.to_bytes(peer))))
         })
     }
 
     fn connect(&self, _ns: &mut dyn Namespace, raw: &[u8], _nonblock: bool) -> Result<(), Errno> {
-        let remote = parse(raw)?;
+        let remote = self.family.parse(raw)?;
         let local = match &*self.state.lock() {
             State::Idle { local } => *local,
             State::Listening { .. } => return Err(Errno::EINVAL),
@@ -847,7 +949,7 @@ impl Socket for InetSocket {
                 };
                 let me = Endpoint { addr, port };
                 let now = crate::time::now_ns();
-                return Ok((T::Own(net.own.connect(me, endpoint(remote), now)), port));
+                return Ok((T::Own(net.own.connect(me, endpoint(remote)?, now)), port));
             }
             let s = net.new_tcp();
             let handle = net.add(iface, s);
@@ -894,7 +996,7 @@ impl Socket for InetSocket {
     }
 
     fn local_addr(&self) -> Vec<u8> {
-        to_bytes(match &*self.state.lock() {
+        self.family.to_bytes(match &*self.state.lock() {
             State::Idle { local } => local.unwrap_or(unspecified()),
             State::Listening { local, .. } => *local,
             State::Connected { local, .. } => *local,
@@ -903,7 +1005,7 @@ impl Socket for InetSocket {
 
     fn peer_addr(&self) -> Result<Vec<u8>, Errno> {
         match &*self.state.lock() {
-            State::Connected { peer, .. } => Ok(to_bytes(*peer)),
+            State::Connected { peer, .. } => Ok(self.family.to_bytes(*peer)),
             _ => Err(Errno::ENOTCONN),
         }
     }
@@ -1042,6 +1144,7 @@ struct UdpState {
 }
 
 pub struct UdpSocket {
+    family: Family,
     state: SpinLock<UdpState>,
     options: Options,
 }
@@ -1111,7 +1214,7 @@ impl Socket for UdpSocket {
     }
 
     fn bind(&self, _ns: &mut dyn Namespace, raw: &[u8]) -> Result<(), Errno> {
-        let ep = parse(raw)?;
+        let ep = self.family.parse(raw)?;
         let mut state = self.state.lock();
         if !state.handles.is_empty() {
             return Err(Errno::EINVAL);
@@ -1129,7 +1232,7 @@ impl Socket for UdpSocket {
 
     /// UDP の connect は、宛先を覚えるだけ(パケットは送らない)
     fn connect(&self, _ns: &mut dyn Namespace, raw: &[u8], _nonblock: bool) -> Result<(), Errno> {
-        let remote = parse(raw)?;
+        let remote = self.family.parse(raw)?;
         let mut state = self.state.lock();
         with(|net| {
             net.route(remote.addr)?;
@@ -1140,11 +1243,17 @@ impl Socket for UdpSocket {
     }
 
     fn local_addr(&self) -> Vec<u8> {
-        to_bytes(self.state.lock().local.unwrap_or(unspecified()))
+        self.family
+            .to_bytes(self.state.lock().local.unwrap_or(unspecified()))
     }
 
     fn peer_addr(&self) -> Result<Vec<u8>, Errno> {
-        self.state.lock().peer.map(to_bytes).ok_or(Errno::ENOTCONN)
+        let family = self.family;
+        self.state
+            .lock()
+            .peer
+            .map(|p| family.to_bytes(p))
+            .ok_or(Errno::ENOTCONN)
     }
 
     fn shutdown(&self, _how: Shutdown) -> Result<(), Errno> {
@@ -1158,7 +1267,7 @@ impl Socket for UdpSocket {
         let (h, dest) = {
             let mut state = self.state.lock();
             let dest = match to {
-                Some(raw) => parse(raw)?,
+                Some(raw) => self.family.parse(raw)?,
                 None => state.peer.ok_or(Errno::EDESTADDRREQ)?,
             };
             let h = with(|net| {
@@ -1192,7 +1301,7 @@ impl Socket for UdpSocket {
             // バッファより長いデータグラムは切る(残りは捨てる。Linux と同じ)
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
-            Some(Ok((n, to_bytes(meta.endpoint))))
+            Some(Ok((n, self.family.to_bytes(meta.endpoint))))
         })
     }
 }

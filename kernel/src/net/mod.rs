@@ -34,6 +34,7 @@ use alloc::vec::Vec;
 /// アドレスファミリーの番号(Linux と同じ)
 pub const AF_UNIX: u32 = 1;
 pub const AF_INET: u32 = 2;
+pub const AF_INET6: u32 = 10;
 
 /// ソケットの種類(`type` の下位ビット)
 pub const SOCK_STREAM: u32 = 1;
@@ -120,7 +121,7 @@ pub const SO_TYPE: u32 = 3;
 pub const SO_ERROR: u32 = 4;
 
 /// 受け付ける (level, 名前)。値は覚えておいて getsockopt で返すが、今はふるまいを変えない
-const KNOWN_OPTIONS: [(u32, u32); 8] = [
+const KNOWN_OPTIONS: [(u32, u32); 9] = [
     (SOL_SOCKET, SO_REUSEADDR),
     (SOL_SOCKET, 6),  // SO_BROADCAST
     (SOL_SOCKET, 7),  // SO_SNDBUF
@@ -129,6 +130,7 @@ const KNOWN_OPTIONS: [(u32, u32); 8] = [
     (SOL_SOCKET, 10), // SO_OOBINLINE
     (SOL_SOCKET, 15), // SO_REUSEPORT
     (IPPROTO_TCP, 1), // TCP_NODELAY
+    (41, 26),         // IPPROTO_IPV6, IPV6_V6ONLY(覚えるだけ。いつもデュアルスタック)
 ];
 
 /// ソケットの設定(int の値のものだけ)
@@ -169,7 +171,11 @@ pub trait Namespace {
 
 /// 最初から入っているファミリー
 #[cfg(feature = "net")]
-static BUILTIN: [(u32, &dyn ProtocolFamily); 2] = [(AF_UNIX, &unix::Unix), (AF_INET, &inet::Inet)];
+static BUILTIN: [(u32, &dyn ProtocolFamily); 3] = [
+    (AF_UNIX, &unix::Unix),
+    (AF_INET, &inet::INET),
+    (AF_INET6, &inet::INET6),
+];
 #[cfg(not(feature = "net"))]
 static BUILTIN: [(u32, &dyn ProtocolFamily); 1] = [(AF_UNIX, &unix::Unix)];
 

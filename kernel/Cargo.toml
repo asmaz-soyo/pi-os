@@ -13,6 +13,12 @@ smoltcp = { version = "0.14", optional = true, default-features = false, feature
     "medium-ethernet",
     "medium-ip",
     "proto-ipv4",
+    "proto-ipv6",
+    # ルーターの広告(RA)から IPv6 のアドレスを作る
+    "proto-ipv6-slaac",
+    # eth0 は IPv4、IPv6 のリンクローカル、SLAAC のアドレスを持つ(既定の上限は 2)
+    "iface-max-addr-count-4",
+    "iface-max-route-count-4",
     "socket-tcp",
     "socket-udp",
     "socket-raw",

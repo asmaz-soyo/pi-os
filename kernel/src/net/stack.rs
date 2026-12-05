@@ -149,6 +149,13 @@ impl Stack {
         };
         let mut config = Config::new(hw);
         config.random_seed = seed;
+        // IPv6 のリンクローカルアドレスがあれば、ルーターの広告(RA)から IPv6 のアドレスとデフォルト
+        // ルートを作る(SLAAC)。smoltcp はルーター要請の送り元にリンクローカルアドレスを使い、
+        // 無ければパニックするので、持たないスタックでは有効にしない
+        config.slaac = addrs.iter().any(|c| match c.address() {
+            smoltcp::wire::IpAddress::Ipv6(a) => a.is_unicast_link_local(),
+            _ => false,
+        });
         let mut capture = Capture::new(dev.link_type(), CAPTURE_LIMIT);
         let mut iface = Interface::new(
             config,
@@ -227,8 +234,9 @@ impl Stack {
         router: Option<Ipv4Address>,
         dns: &[Ipv4Address],
     ) {
+        // 入れ替えるのは IPv4 のアドレスだけ(IPv6 のリンクローカルや SLAAC のアドレスは残す)
         self.iface.update_ip_addrs(|addrs| {
-            addrs.clear();
+            addrs.retain(|c| !matches!(c, IpCidr::Ipv4(_)));
             if let Some(a) = address {
                 let _ = addrs.push(IpCidr::Ipv4(a));
             }
@@ -249,8 +257,14 @@ impl Stack {
     }
 
     /// デフォルトルートがあるか
-    pub fn has_default_route(&self) -> bool {
-        self.iface.routes().get_default_ipv4_route().is_some()
+    /// IPv4(`v6` なら IPv6)のデフォルトルートがあるか
+    pub fn has_default_route(&self, v6: bool) -> bool {
+        let routes = self.iface.routes();
+        if v6 {
+            routes.get_default_ipv6_route().is_some()
+        } else {
+            routes.get_default_ipv4_route().is_some()
+        }
     }
 
     /// 届いたものを処理し、送るものを送る。何か変わったら true
@@ -309,13 +323,33 @@ mod tests {
             stack.iface.ipv4_addr(),
             Some(Ipv4Address::new(10, 0, 2, 15))
         );
-        assert!(stack.has_default_route());
+        assert!(stack.has_default_route(false));
         assert_eq!(stack.dns, [dns]);
         // 借りたものを失った(期限切れなど)
         stack.apply(None, None, &[]);
         assert_eq!(stack.iface.ipv4_addr(), None);
-        assert!(!stack.has_default_route());
+        assert!(!stack.has_default_route(false));
         assert!(stack.dns.is_empty());
+    }
+
+    #[test]
+    fn a_dhcp_lease_keeps_the_ipv6_addresses() {
+        // DHCP が当てるのは IPv4 のアドレスだけ。リンクローカルや SLAAC のアドレスは消さない
+        use smoltcp::wire::{Ipv4Address, Ipv4Cidr, Ipv6Address};
+        let ll = IpCidr::new(
+            IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            64,
+        );
+        let mut stack = Stack::new(Box::new(Loopback::new()), &[ll], 1, 0);
+        let lease = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24);
+        stack.apply(Some(lease), None, &[]);
+        assert!(stack.iface.ip_addrs().contains(&ll));
+        assert_eq!(
+            stack.iface.ipv4_addr(),
+            Some(Ipv4Address::new(10, 0, 2, 15))
+        );
+        stack.apply(None, None, &[]);
+        assert_eq!(stack.iface.ip_addrs(), [ll]);
     }
 
     #[test]

@@ -291,6 +291,23 @@ JS
     }
 
     #[test_case]
+    fn eth0_gets_an_ipv6_address_by_slaac() {
+        // QEMU のユーザーモードのネットワークは、ルーター要請に広告(プレフィックス fec0::/64)で答える。
+        // アドレスはプレフィックスと、MAC 52:54:00:12:34:56 から作る EUI-64
+        let want =
+            kernel::net::inet::Ipv6Address::new(0xfec0, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
+        let mut got = None;
+        for _ in 0..500 {
+            got = kernel::net::inet::ipv6_of(1);
+            if got.is_some() {
+                break;
+            }
+            kernel::sched::sleep_until(kernel::time::now_ns() + 10_000_000);
+        }
+        assert_eq!(got, Some(want));
+    }
+
+    #[test_case]
     fn tcp_reaches_the_outside_through_virtio_net() {
         assert!(wait_for_dhcp().is_some());
         // QEMU の guestfwd で、10.0.2.100:7 への接続はホストの `cat` につながる(エコーサーバー)
@@ -324,10 +341,13 @@ JS
         assert!(wait_for_dhcp().is_some());
         // ファイルを 16 進の文字列にして、`at 位置 長さ` でバイトを取り出す(1 バイト = 2 文字)。
         // 頭の 24 バイトのあとが最初のフレーム(16 バイトの記録の頭 + Ethernet のフレーム)。
-        // 宛先はブロードキャスト、種類は IPv4、UDP の 68 番から 67 番(DHCP の DISCOVER)
+        // 最初の poll で、smoltcp はまず IPv6 のルーター要請(SLAAC。宛先 33:33:00:00:00:02、種類 IPv6、
+        // 70 バイト)を出し、次に DHCP の DISCOVER(宛先はブロードキャスト、種類は IPv4、UDP の 68 番から
+        // 67 番)を出す。2 つ目のフレームは 24 + 16 + 70 + 16 = 126 バイト目から
         let script = b"h=$(hexdump -v -e '1/1 \"%02x\"' /proc/pios/net/eth0.pcap); at() { echo ${h:$(($1 * 2)):$(($2 * 2))}; }; \
-            test $(at 0 4) = d4c3b2a1 && test $(at 20 1) = 01 && test $(at 40 6) = ffffffffffff && \
-            test $(at 52 2) = 0800 && test $(at 74 4) = 00440043";
+            test $(at 0 4) = d4c3b2a1 && test $(at 20 1) = 01 && \
+            test $(at 40 6) = 333300000002 && test $(at 52 2) = 86dd && \
+            test $(at 126 6) = ffffffffffff && test $(at 138 2) = 0800 && test $(at 160 4) = 00440043";
         let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
         assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
     }

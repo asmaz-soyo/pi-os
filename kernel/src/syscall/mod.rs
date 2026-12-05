@@ -555,6 +555,8 @@ mod tests_flock;
 mod tests_futex;
 #[cfg(all(test, feature = "net"))]
 mod tests_inet;
+#[cfg(all(test, feature = "net"))]
+mod tests_inet6;
 #[cfg(test)]
 mod tests_link;
 #[cfg(test)]
