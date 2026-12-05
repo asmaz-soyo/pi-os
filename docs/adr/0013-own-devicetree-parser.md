@@ -25,3 +25,7 @@
 
 - DTB の仕様の細かい所(オーバーレイ、phandle をたどる割り込みの親など)は、必要になったら足す
 - 計画書の「`fdt` クレートで」は、この ADR で置き換える
+
+## 実装の状況
+
+- 2026-12-06:読み取り器(`docs/notes/p3-17-devicetree.md`)。起動時に x0 か `Board::DTB_AT` から読み、RAM の範囲と virtio-mmio の枠に使う(`docs/notes/p3-18-devicetree-at-boot.md`)

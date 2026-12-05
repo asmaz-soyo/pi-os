@@ -43,16 +43,6 @@ static INTC: SpinLock<GicV2<MmioRegion>> = SpinLock::new(GicV2::new(
 static SGI_REGS: SpinLock<MmioRegion> =
     SpinLock::new(unsafe { MmioRegion::new(device_va(GICD_PHYS)) });
 
-const VIRTIO_SLOTS: [usize; 32] = {
-    let mut slots = [0; 32];
-    let mut i = 0;
-    while i < 32 {
-        slots[i] = 0x0a00_0000 + i * 0x200;
-        i += 1;
-    }
-    slots
-};
-
 static GPIO_CTRL: SpinLock<Pl061<MmioRegion>> =
     SpinLock::new(Pl061::new(unsafe { MmioRegion::new(device_va(GPIO_PHYS)) }));
 
@@ -60,16 +50,16 @@ struct Board;
 
 impl boot::Board for Board {
     const NAME: &'static str = "qemu-virt";
-    /// `-m 128M` の RAM
+    /// `-m 128M` の RAM(デバイスツリーがないときだけ使う)
     const RAM: Range<u64> = 0x4000_0000..0x4800_0000;
+    /// QEMU は ELF のカーネルには x0 で DTB を渡さず、RAM の先頭に置く(カーネルの手前に収まるとき)
+    const DTB_AT: Option<usize> = Some(0x4000_0000);
     /// GIC(0x0800_0000〜)、PL011(0x0900_0000)、virtio-mmio(0x0a00_0000〜)を含む範囲
     #[allow(clippy::single_range_in_vec_init)] // 範囲の一覧(たまたま1つ)
     const DEVICES: &'static [Range<u64>] = &[0x0800_0000..0x0a00_4000];
-    /// virtio-mmio の枠 32 個(hw/arm/virt.c の VIRT_MMIO、0x200 ずつ)
-    const VIRTIO_MMIO: &'static [usize] = &VIRTIO_SLOTS;
-    /// virtio-mmio の枠 i は SPI 16 + i(GIC の番号では 32 を足して 48 + i)
-    fn virtio_irq(slot: usize) -> Option<u32> {
-        Some(48 + slot as u32)
+    /// virtio-mmio の枠と割り込みは、デバイスツリーから(GIC の書き方)
+    fn irq_from_devicetree(cells: &[u32]) -> Option<u32> {
+        gicv2::irq_from_devicetree(cells)
     }
     /// EL1 物理タイマ(PPI 14 = INTID 30)
     const TIMER_IRQ: u32 = 30;
@@ -119,8 +109,8 @@ impl boot::Board for Board {
 
 /// `arch_aarch64::boot` の `_start` から呼ばれる。`dtb` はデバイスツリーの物理アドレス。
 #[unsafe(no_mangle)]
-extern "C" fn kernel_main(_dtb: usize) -> ! {
-    boot::init::<Board>();
+extern "C" fn kernel_main(dtb: usize) -> ! {
+    boot::init::<Board>(dtb);
 
     #[cfg(test)]
     test_main();
@@ -248,6 +238,19 @@ JS
                 .iter()
                 .any(|&(irq, name, _)| irq == 33 && name == "uart"),
             "{counts:?}"
+        );
+    }
+
+    #[test_case]
+    fn the_device_tree_from_qemu_gives_the_ram_and_the_virtio_slots() {
+        // QEMU が RAM の先頭に置いた DTB を読む。RAM は -m 128M、virtio-mmio の枠は 32 個
+        let fdt = boot::device_tree().expect("QEMU virt puts a DTB at the start of RAM");
+        assert_eq!(boot::ram(), 0x4000_0000..0x4800_0000);
+        assert_eq!(fdt.compatible("virtio,mmio").count(), 32);
+        assert_eq!(
+            fdt.find_path("/chosen")
+                .and_then(|c| c.property_str("stdout-path")),
+            Some("/pl011@9000000")
         );
     }
 

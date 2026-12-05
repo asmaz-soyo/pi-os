@@ -120,11 +120,41 @@ impl<M: Mmio> IrqController for GicV2<M> {
     }
 }
 
+/// デバイスツリーの `interrupts`(GIC の書き方:種類、番号、フラグの 3 つの数)を、GIC の
+/// 割り込み番号にする。種類 0 は SPI(32 から)、1 は PPI(16 から)
+pub fn irq_from_devicetree(cells: &[u32]) -> Option<u32> {
+    const SPI: u32 = 0;
+    const PPI: u32 = 1;
+    match cells {
+        [SPI, n, _, ..] => Some(32 + n),
+        [PPI, n, _, ..] => Some(16 + n),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hal::irq::IrqController;
     use hal::mock::FakeMmio;
+
+    #[test]
+    fn device_tree_interrupts_become_gic_numbers() {
+        // デバイスツリーの GIC の割り込みは 3 つの数:種類(0 = SPI、1 = PPI)、番号、フラグ。
+        // GIC の番号では、SPI は 32 から、PPI は 16 から
+        assert_eq!(
+            irq_from_devicetree(&[0, 16, 1]),
+            Some(48),
+            "virtio-mmio の枠 0"
+        );
+        assert_eq!(
+            irq_from_devicetree(&[1, 14, 0xf04]),
+            Some(30),
+            "タイマ(PPI 14)"
+        );
+        assert_eq!(irq_from_devicetree(&[2, 1, 4]), None, "知らない種類");
+        assert_eq!(irq_from_devicetree(&[0, 1]), None, "数が足りない");
+    }
 
     fn gic() -> GicV2<FakeMmio> {
         GicV2::new(FakeMmio::new(), FakeMmio::new())

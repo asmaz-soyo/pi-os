@@ -28,6 +28,7 @@ name = "boot"
 version = "0.1.0"
 dependencies = [
  "arch-aarch64",
+ "devicetree",
  "hal",
  "kernel",
  "spin",

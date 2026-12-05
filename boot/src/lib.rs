@@ -28,18 +28,18 @@ use kernel::sync::SpinLock;
 pub trait Board: 'static {
     /// ボードの名前(起動メッセージに出る)
     const NAME: &'static str;
-    /// カーネルが使ってよい RAM(物理アドレス)
+    /// カーネルが使ってよい RAM(物理アドレス)。デバイスツリーがないときに使う
     const RAM: Range<u64>;
+    /// ブートローダが x0 で DTB を渡さないとき、DTB を置く場所(物理アドレス)。ないボードは None
+    const DTB_AT: Option<usize> = None;
     /// デバイスのレジスタがある範囲(物理アドレス)
     const DEVICES: &'static [Range<u64>];
     /// ARM Generic Timer の割り込み番号(割り込みコントローラでの番号)
     const TIMER_IRQ: u32;
     /// タイマ割り込みの頻度
     const TIMER_HZ: u64 = 100;
-    /// virtio-mmio の枠の物理アドレス(ないボードは空)
-    const VIRTIO_MMIO: &'static [usize] = &[];
-    /// `VIRTIO_MMIO` の `slot` 番目の枠の割り込み番号(ないボードは None)
-    fn virtio_irq(_slot: usize) -> Option<u32> {
+    /// デバイスツリーの `interrupts` を、割り込みコントローラの番号にする(読めなければ None)
+    fn irq_from_devicetree(_cells: &[u32]) -> Option<u32> {
         None
     }
     /// GPIO コントローラの割り込み番号(ないボードは None)
@@ -76,8 +76,62 @@ pub const fn device_va(pa: usize) -> usize {
     phys_to_virt(PhysAddr(pa as u64)).0 as usize
 }
 
-/// 起動処理。`kernel_main` の最初に呼ぶ。順番に意味がある。
-pub fn init<B: Board>() {
+pub use devicetree;
+
+/// 起動時に受け取ったデバイスツリー
+static DEVICE_TREE: spin::Once<devicetree::Fdt<'static>> = spin::Once::new();
+/// カーネルが使う RAM の範囲(デバイスツリーから。なければ `Board::RAM`)
+static RAM: spin::Once<Range<u64>> = spin::Once::new();
+
+/// 起動時に受け取ったデバイスツリー(なければ None)
+pub fn device_tree() -> Option<&'static devicetree::Fdt<'static>> {
+    DEVICE_TREE.get()
+}
+
+/// カーネルが使う RAM の範囲
+pub fn ram() -> Range<u64> {
+    RAM.get().cloned().unwrap_or(0..0)
+}
+
+/// 起動用のページテーブルで、通常のメモリとして読める範囲:カーネルのある 1GiB のうち、
+/// デバイスより下
+fn boot_visible<B: Board>() -> Range<u64> {
+    const GIB: u64 = 1 << 30;
+    let image = arch_aarch64::boot::kernel_image_phys();
+    let start = image.start.0 & !(GIB - 1);
+    let end = B::DEVICES
+        .iter()
+        .map(|d| d.start)
+        .filter(|&d| d > image.start.0)
+        .fold(start + GIB, u64::min);
+    start..end
+}
+
+/// デバイスツリーを探す:x0 で渡されたもの(実機の Pi のファームウェア)、なければボードが知って
+/// いる場所(QEMU の virt は RAM の先頭に置き、x0 には入れない)。起動用のマップで見える範囲に
+/// あるものだけ読む
+fn find_device_tree<B: Board>(x0: usize) {
+    let visible = boot_visible::<B>();
+    for pa in [Some(x0), B::DTB_AT].into_iter().flatten() {
+        let pa = pa as u64;
+        if pa == 0 || pa < visible.start || pa + 40 > visible.end {
+            continue;
+        }
+        // SAFETY: pa は起動用のマップで読める RAM。マップの外まで続くものは下で捨てる
+        let Ok(fdt) =
+            (unsafe { devicetree::Fdt::from_ptr(phys_to_virt(PhysAddr(pa)).0 as *const u8) })
+        else {
+            continue;
+        };
+        if pa + fdt.size() as u64 <= visible.end {
+            DEVICE_TREE.call_once(|| fdt);
+            return;
+        }
+    }
+}
+
+/// 起動処理。`kernel_main` の最初に呼ぶ。`dtb` はブートローダが x0 で渡した値。順番に意味がある。
+pub fn init<B: Board>(dtb: usize) {
     // 1. 例外ベクタ(以降の不具合を例外として捕まえられるように)
     exception::init();
     // コアの番号の知り方(ここまでの起動はコア 0 が 1 つで行う)
@@ -85,13 +139,25 @@ pub fn init<B: Board>() {
     kernel::percpu::ONLINE.mark(0);
     // CPU の機能(ID レジスタから)。プログラムに AT_HWCAP で渡す
     kernel::exec::set_hwcaps(arch_aarch64::hwcap::current());
-    // 2. 物理メモリとページテーブル(デバイスのアドレスが見えるようになる)
+    // 2. デバイスツリー(RAM の大きさと、あとで探すデバイスが分かる)
+    find_device_tree::<B>(dtb);
+    // 3. 物理メモリとページテーブル(デバイスのアドレスが見えるようになる)
     init_memory::<B>();
     // 3. カーネルヒープ(ここから Box や Vec が使える)
     init_heap();
     // 4. UART と割り込みコントローラ。ここから println! が使える
     B::init_devices();
     kernel::console::set_console(B::console());
+    if let Some(fdt) = device_tree() {
+        let ram = ram();
+        kernel::println!(
+            "devicetree: {} nodes, RAM {:#x}..{:#x} ({} MiB)",
+            fdt.nodes().count(),
+            ram.start,
+            ram.end,
+            (ram.end - ram.start) >> 20
+        );
+    }
     probe_virtio::<B>();
     // 5. スケジューラ(ここまでの起動処理がタスク 0 になる)
     init_scheduler();
@@ -119,8 +185,14 @@ pub fn init<B: Board>() {
 /// カーネルのページテーブルを作り直して切り替える。
 fn init_memory<B: Board>() {
     let image = arch_aarch64::boot::kernel_image_phys();
+    let image_range = image.start.0..image.end.0;
+    // RAM の範囲:デバイスツリーにあればそこから(QEMU の -m や、実機の GPU との分け方で変わる)
+    let ram = device_tree()
+        .and_then(|f| kernel::mm::layout::usable_ram(f.memory(), &image_range, boot_visible::<B>()))
+        .unwrap_or(B::RAM);
+    RAM.call_once(|| ram.clone());
     let start = image.end.align_up();
-    let end = PhysAddr(B::RAM.end);
+    let end = PhysAddr(ram.end);
     let frames = ((end - start) / PAGE_SIZE) as usize;
     // 参照カウントの表は、管理する領域の先頭に置く
     // SAFETY: start 以降はカーネルのイメージの外の RAM で、起動用のマップで見えている
@@ -131,13 +203,19 @@ fn init_memory<B: Board>() {
     allocator
         .reserve(start, (frames * 2) as u64)
         .expect("reference count table fits in RAM");
+    // デバイスツリーがカーネルより後ろの RAM にあれば(実機の Pi)、上書きされないよう取っておく
+    if let Some(fdt) = device_tree() {
+        let va = fdt.as_bytes().as_ptr() as u64;
+        let pa = PhysAddr(va - phys_to_virt(PhysAddr(0)).0).align_down();
+        if pa >= start && pa < end {
+            let _ = allocator.reserve(pa, fdt.size() as u64 + (va & (PAGE_SIZE - 1)));
+        }
+    }
     kernel::mm::init_frames(allocator);
 
     // SAFETY: フレームは RAM から取るので、線形マップで見える
     let mut mem = unsafe { LinearTableMemory::new(|| kernel::mm::alloc_frame().ok()) };
     let kernel_table = PageTable::new(&mut mem).expect("frame for kernel table");
-    let ram = B::RAM;
-    let image_range = image.start.0..image.end.0;
     for m in kernel::mm::layout::kernel_mappings(ram, image_range, B::DEVICES) {
         kernel_table
             .map_range(&mut mem, phys_to_virt(m.pa), m.pa, m.len, m.flags)
@@ -268,8 +346,21 @@ fn init_scheduler() {
 /// - virtio-net(1):`eth0`、`eth1`、… としてネットワークデバイスに登録する
 fn probe_virtio<B: Board>() {
     use hal::mmio::Mmio;
+    // virtio-mmio の枠は、デバイスツリーの `compatible = "virtio,mmio"` のノード。アドレスの順に
+    // 見る(ディスクの名前 vda、vdb… が、枠の順番で決まるように)。マップした範囲の外は使わない
+    let mapped = |pa: u64| B::DEVICES.iter().any(|d| d.contains(&pa));
+    let mut slots: alloc::vec::Vec<(usize, Option<u32>)> = device_tree()
+        .into_iter()
+        .flat_map(|f| f.compatible("virtio,mmio"))
+        .filter_map(|n| {
+            let (pa, _) = n.reg().next()?;
+            let cells: alloc::vec::Vec<u32> = n.cells("interrupts")?.collect();
+            mapped(pa).then_some((pa as usize, B::irq_from_devicetree(&cells)))
+        })
+        .collect();
+    slots.sort_by_key(|&(pa, _)| pa);
     let mut next_disk = b'a';
-    for (slot, &pa) in B::VIRTIO_MMIO.iter().enumerate() {
+    for (pa, irq) in slots {
         // SAFETY: pa は virtio-mmio の枠で、デバイスの範囲としてマップ済み
         let mut regs = unsafe { hal::mmio::MmioRegion::new(device_va(pa)) };
         if regs.read(virtio_blk::MAGIC) != 0x7472_6976 {
@@ -281,7 +372,7 @@ fn probe_virtio<B: Board>() {
                     next_disk += 1;
                 }
             }
-            1 => probe_net::<B>(pa, B::virtio_irq(slot)),
+            1 => probe_net::<B>(pa, irq),
             _ => {} // 空の枠(0)やまだ知らないデバイス
         }
     }

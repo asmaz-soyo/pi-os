@@ -81,8 +81,8 @@ impl boot::Board for Board {
 
 /// `arch_aarch64::boot` の `_start` から呼ばれる。`dtb` はデバイスツリーの物理アドレス。
 #[unsafe(no_mangle)]
-extern "C" fn kernel_main(_dtb: usize) -> ! {
-    boot::init::<Board>();
+extern "C" fn kernel_main(dtb: usize) -> ! {
+    boot::init::<Board>(dtb);
 
     #[cfg(test)]
     test_main();
@@ -108,4 +108,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 #[cfg(test)]
 mod tests {
     ktest::common_tests!();
+
+    #[test_case]
+    fn without_a_device_tree_the_board_constants_are_used() {
+        // QEMU の raspi3b は、ELF のカーネルに DTB を渡さない(実機ではファームウェアが x0 で渡す)
+        assert!(boot::device_tree().is_none());
+        assert_eq!(boot::ram(), <super::Board as boot::Board>::RAM);
+    }
 }

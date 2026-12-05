@@ -24,6 +24,19 @@ fn page_up(x: u64) -> u64 {
 }
 
 /// カーネルのページテーブルに載せるマッピングの一覧。
+/// デバイスツリーの RAM の範囲 (始まり, 大きさ) から、カーネルのイメージを含むものを選び、
+/// `visible`(起動時のマップで見える範囲)で切る。含むものがなければ None
+pub fn usable_ram(
+    ranges: impl Iterator<Item = (u64, u64)>,
+    image: &Range<u64>,
+    visible: Range<u64>,
+) -> Option<Range<u64>> {
+    ranges
+        .map(|(start, len)| start..start.saturating_add(len))
+        .find(|r| r.start <= image.start && image.end <= r.end)
+        .map(|r| r.start.max(visible.start)..r.end.min(visible.end))
+}
+
 pub fn kernel_mappings<'a>(
     ram: Range<u64>,
     image: Range<u64>,
@@ -118,6 +131,32 @@ mod tests {
                 len: 0x200_0000,
                 flags: MapFlags::DEVICE
             })
+        );
+    }
+
+    #[test]
+    fn the_ram_holding_the_kernel_is_chosen_and_clipped_to_what_boot_can_see() {
+        // デバイスツリーの RAM の範囲から、カーネルのイメージを含むものを選ぶ
+        let ranges = [(0x0, 0x1000), (0x4000_0000, 0x2000_0000)];
+        let image = 0x4020_0000..0x4040_0000;
+        assert_eq!(
+            usable_ram(ranges.into_iter(), &image, 0x4000_0000..0x8000_0000),
+            Some(0x4000_0000..0x6000_0000)
+        );
+        // 起動時に見える範囲(カーネルのある 1GiB)より大きければ切る
+        let big = [(0x4000_0000, 0x1_0000_0000)];
+        assert_eq!(
+            usable_ram(big.into_iter(), &image, 0x4000_0000..0x8000_0000),
+            Some(0x4000_0000..0x8000_0000)
+        );
+        // カーネルを含む範囲がなければ None(決め打ちの値を使う)
+        assert_eq!(
+            usable_ram(
+                [(0x0, 0x1000)].into_iter(),
+                &image,
+                0x4000_0000..0x8000_0000
+            ),
+            None
         );
     }
 }
