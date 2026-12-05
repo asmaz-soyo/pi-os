@@ -91,16 +91,22 @@ pub enum DefaultAction {
     Terminate,
     /// 何もしない
     Ignore,
+    /// プロセスを止める(ジョブ制御。SIGCONT で続く)
+    Stop,
 }
 
-/// 既定の動作(止める・続けるはジョブ制御がまだないので、無視として扱う)
+/// 既定の動作。SIGCONT は「何もしない」:続けるのは、送った時点で行う(`ProcessTable::send`)
 pub fn default_action(sig: u32) -> DefaultAction {
     match sig {
-        SIGCHLD | SIGURG | SIGWINCH | SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => {
-            DefaultAction::Ignore
-        }
+        SIGCHLD | SIGURG | SIGWINCH | SIGCONT => DefaultAction::Ignore,
+        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => DefaultAction::Stop,
         _ => DefaultAction::Terminate,
     }
+}
+
+/// 止めるシグナルか
+pub fn is_stop(sig: u32) -> bool {
+    default_action(sig) == DefaultAction::Stop
 }
 
 /// シグナルをどう処理するか
@@ -108,6 +114,7 @@ pub fn default_action(sig: u32) -> DefaultAction {
 pub enum Disposition {
     Ignore,
     Terminate,
+    Stop,
     Handle(SigAction),
 }
 
@@ -147,6 +154,7 @@ impl Actions {
             SIG_DFL => match default_action(sig) {
                 DefaultAction::Terminate => Disposition::Terminate,
                 DefaultAction::Ignore => Disposition::Ignore,
+                DefaultAction::Stop => Disposition::Stop,
             },
             _ => Disposition::Handle(act),
         }
@@ -210,10 +218,15 @@ mod tests {
         ] {
             assert_eq!(default_action(sig), DefaultAction::Terminate, "{sig}");
         }
-        // 子が終わった、窓の大きさが変わった、などは知らせるだけ
-        for sig in [SIGCHLD, SIGURG, SIGWINCH, SIGCONT, SIGSTOP, SIGTSTP] {
+        // 子が終わった、窓の大きさが変わった、などは知らせるだけ。SIGCONT も(続けるのは送ったとき)
+        for sig in [SIGCHLD, SIGURG, SIGWINCH, SIGCONT] {
             assert_eq!(default_action(sig), DefaultAction::Ignore, "{sig}");
         }
+        // ジョブ制御:止める
+        for sig in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            assert_eq!(default_action(sig), DefaultAction::Stop, "{sig}");
+        }
+        assert_eq!(Actions::default().disposition(SIGTSTP), Disposition::Stop);
     }
 
     #[test]

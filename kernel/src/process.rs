@@ -11,6 +11,7 @@ use crate::sync::SpinLock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// mmap で場所を選ぶときに使い始めるアドレス
 pub const MMAP_BASE: u64 = 0x0000_4000_0000_0000;
@@ -22,6 +23,10 @@ pub enum ExitStatus {
     Code(i32),
     /// シグナルで終わった(フォールト、強制終了)
     Signal(i32),
+    /// シグナルで止まった(ジョブ制御。wait4 の WUNTRACED への報告だけに使う)
+    Stopped(i32),
+    /// SIGCONT で続いた(wait4 の WCONTINUED への報告だけに使う)
+    Continued,
 }
 
 impl ExitStatus {
@@ -30,6 +35,8 @@ impl ExitStatus {
         match self {
             Self::Code(n) => ((n as u32) & 0xff) << 8,
             Self::Signal(s) => (s as u32) & 0x7f,
+            Self::Stopped(s) => (((s as u32) & 0xff) << 8) | 0x7f,
+            Self::Continued => 0xffff,
         }
     }
 
@@ -37,7 +44,8 @@ impl ExitStatus {
     pub fn shell_code(self) -> i32 {
         match self {
             Self::Code(n) => n,
-            Self::Signal(s) => 128 + s,
+            Self::Signal(s) | Self::Stopped(s) => 128 + s,
+            Self::Continued => 0,
         }
     }
 }
@@ -304,6 +312,26 @@ struct ThreadInfo {
     ids: crate::cred::Ids,
 }
 
+/// wait4 で、終わった子のほかに何を報告してほしいか
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WaitFor {
+    /// 止まった子(WUNTRACED)
+    pub stopped: bool,
+    /// 続いた子(WCONTINUED)
+    pub continued: bool,
+}
+
+/// 止まっているプロセスが、続けられるのを待つ待ち行列
+pub static STOP_WQ: crate::wait::WaitQueue = crate::wait::WaitQueue::new();
+
+/// プロセス(スレッドのグループ)の、止まっているかと、親にまだ報告していない変化
+#[derive(Clone, Copy, Default)]
+struct StopState {
+    stopped: bool,
+    /// 親への報告(Stopped か Continued)。wait4 で 1 度だけ取る
+    report: Option<ExitStatus>,
+}
+
 /// プロセス(スレッドのグループ)ごとの、プロセスグループとセッション
 #[derive(Clone, Copy)]
 struct Job {
@@ -327,6 +355,8 @@ pub struct ProcessTable {
     masks: SpinLock<BTreeMap<Pid, u64>>,
     /// 終わったプロセス:番号 → (親の番号, 終わり方)
     zombies: SpinLock<BTreeMap<Pid, (Pid, ExitStatus)>>,
+    /// 止まっている、または止まった・続いたことを親にまだ報告していないプロセス(tgid)
+    stops: SpinLock<BTreeMap<Pid, StopState>>,
     /// プロセス(tgid)ごとの、もういない CPU 時間(終わったスレッドの分と、回収した子の分)
     usage: SpinLock<BTreeMap<Pid, Usage>>,
 }
@@ -356,8 +386,67 @@ impl ProcessTable {
             signals: SpinLock::new(BTreeMap::new()),
             masks: SpinLock::new(BTreeMap::new()),
             zombies: SpinLock::new(BTreeMap::new()),
+            stops: SpinLock::new(BTreeMap::new()),
             usage: SpinLock::new(BTreeMap::new()),
         }
+    }
+
+    /// プロセス `tgid` を止める(止めるシグナル `sig` を配ったとき)。親に報告して SIGCHLD を送る。
+    /// もう止まっていれば false
+    pub fn stop_group(&self, tgid: Pid, sig: u32) -> bool {
+        {
+            let mut stops = self.stops.lock();
+            let st = stops.entry(tgid).or_default();
+            if st.stopped {
+                return false;
+            }
+            *st = StopState {
+                stopped: true,
+                report: Some(ExitStatus::Stopped(sig as i32)),
+            };
+        }
+        self.notify_parent(tgid);
+        true
+    }
+
+    /// 止まっているプロセス `tgid` を続ける(SIGCONT を送ったとき)。親に報告して SIGCHLD を送る
+    pub fn continue_group(&self, tgid: Pid) {
+        {
+            let mut stops = self.stops.lock();
+            match stops.get_mut(&tgid) {
+                Some(st) if st.stopped => {
+                    *st = StopState {
+                        stopped: false,
+                        report: Some(ExitStatus::Continued),
+                    }
+                }
+                _ => return,
+            }
+        }
+        STOP_WQ.wake_all();
+        self.notify_parent(tgid);
+    }
+
+    pub fn is_stopped(&self, tgid: Pid) -> bool {
+        self.stops.lock().get(&tgid).is_some_and(|s| s.stopped)
+    }
+
+    /// 子の様子が変わった(止まった・続いた):wait4 で待っている親を起こし、SIGCHLD を送る
+    fn notify_parent(&self, tgid: Pid) {
+        CHILD_WQ.wake_all();
+        let ppid = self.info.lock().get(&tgid).map_or(0, |i| i.ppid);
+        if ppid != 0 {
+            let _ = self.send_group(ppid, crate::signal::SIGCHLD);
+        }
+    }
+
+    /// 止まっているスレッド `tid` を、続けられるか SIGKILL が来るまで眠らせる
+    pub fn wait_while_stopped(&self, tid: Pid) {
+        let tgid = self.group_of(tid).unwrap_or(tid);
+        let kill = crate::signal::bit(crate::signal::SIGKILL);
+        crate::wait::wait_event(&[&STOP_WQ], None, || {
+            (!self.is_stopped(tgid) || self.pending(tid) & kill != 0).then_some(())
+        });
     }
 
     /// 終わったスレッドの CPU 時間を、そのプロセス(`tgid`)に残す
@@ -468,7 +557,31 @@ impl ProcessTable {
 
     /// スレッド `tid` にシグナルを送る(保留にして、眠っていれば起こす)
     pub fn send(&self, tid: Pid, sig: u32) {
-        *self.signals.lock().entry(tid).or_default() |= crate::signal::bit(sig);
+        use crate::signal::{SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, bit, is_stop};
+        let tgid = self.group_of(tid).unwrap_or(tid);
+        if sig == SIGCONT || is_stop(sig) {
+            // SIGCONT と止めるシグナルは打ち消し合う:保留中の相手を、グループのどのスレッドからも捨てる
+            let drop: u64 = if sig == SIGCONT {
+                bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU)
+            } else {
+                bit(SIGCONT)
+            };
+            let threads = self.threads_of(tgid);
+            let mut signals = self.signals.lock();
+            for t in threads.iter().chain(core::iter::once(&tid)) {
+                if let Some(p) = signals.get_mut(t) {
+                    *p &= !drop;
+                }
+            }
+        }
+        if sig == SIGCONT {
+            // 続けるのは、配る前(ブロックや無視されていても続く)
+            self.continue_group(tgid);
+        }
+        *self.signals.lock().entry(tid).or_default() |= bit(sig);
+        if sig == SIGKILL {
+            STOP_WQ.wake_all(); // 止まっていても、起きて終わる
+        }
         crate::sched::wake(tid);
         crate::wait::POLL_WQ.wake_all();
     }
@@ -658,6 +771,7 @@ impl ProcessTable {
         drop(process);
         if tgid == pid {
             self.jobs.lock().remove(&pid);
+            self.stops.lock().remove(&pid);
             crate::itimer::forget(pid); // 区間タイマもプロセスのもの
         }
         // pidfd で終わるのを待っている人(poll / epoll)を起こす
@@ -698,13 +812,39 @@ impl ProcessTable {
     }
 
     /// `ppid` の子(`pid` が Some ならその子だけ)のうち、終わったものを1つ片付けて返す。
+    /// `want` で頼まれていれば、止まった・続いた子も報告する(1 度だけ)。
     /// まだ終わっていなければ `Ok(None)`、当てはまる子がいなければ `ECHILD`。
     pub fn wait_child(
         &self,
         ppid: Pid,
         pid: Option<Pid>,
+        want: WaitFor,
     ) -> Result<Option<(Pid, ExitStatus, CpuTimes)>, crate::Errno> {
         let matches = |child: Pid| pid.is_none_or(|p| p == child);
+        if want.stopped || want.continued {
+            let children: Vec<Pid> = self
+                .info
+                .lock()
+                .iter()
+                .filter(|(c, i)| i.ppid == ppid && i.tgid == **c && matches(**c))
+                .map(|(c, _)| *c)
+                .collect();
+            let mut stops = self.stops.lock();
+            for child in children {
+                let Some(st) = stops.get_mut(&child) else {
+                    continue;
+                };
+                let wanted = match st.report {
+                    Some(ExitStatus::Stopped(_)) => want.stopped,
+                    Some(ExitStatus::Continued) => want.continued,
+                    _ => false,
+                };
+                if wanted {
+                    let report = st.report.take().expect("checked above");
+                    return Ok(Some((child, report, (0, 0))));
+                }
+            }
+        }
         let found = {
             let mut zombies = self.zombies.lock();
             let found = zombies
@@ -782,6 +922,64 @@ mod tests {
         assert_eq!(table.with(6, |_| ()), None);
     }
 
+    const STOPPED_TOO: WaitFor = WaitFor {
+        stopped: true,
+        continued: true,
+    };
+
+    #[test]
+    fn a_stopped_child_is_reported_once_to_a_parent_that_asks_for_it() {
+        // ジョブ制御:止まった子は wait4(WUNTRACED) に 1 度だけ報告される(終わってはいない)
+        let table = ProcessTable::new();
+        let (mut child, _) = process();
+        child.ppid = 7;
+        table.insert(8, child);
+        assert!(table.stop_group(8, crate::signal::SIGTSTP));
+        assert!(table.is_stopped(8));
+        assert!(
+            !table.stop_group(8, crate::signal::SIGSTOP),
+            "もう止まっている"
+        );
+        // WUNTRACED を付けない待ちには見えない
+        assert_eq!(table.wait_child(7, None, WaitFor::default()), Ok(None));
+        let (pid, status, _) = table.wait_child(7, None, STOPPED_TOO).unwrap().unwrap();
+        assert_eq!(
+            (pid, status),
+            (8, ExitStatus::Stopped(crate::signal::SIGTSTP as i32))
+        );
+        assert_eq!(status.wait_status(), 0x147f, "WIFSTOPPED、WSTOPSIG = 20");
+        assert_eq!(
+            table.wait_child(7, None, STOPPED_TOO),
+            Ok(None),
+            "報告は 1 度だけ"
+        );
+        // 続けると、WCONTINUED に報告される
+        table.continue_group(8);
+        assert!(!table.is_stopped(8));
+        let (_, status, _) = table.wait_child(7, None, STOPPED_TOO).unwrap().unwrap();
+        assert_eq!(status, ExitStatus::Continued);
+        assert_eq!(status.wait_status(), 0xffff);
+        table.exit(8, ExitStatus::Code(0));
+    }
+
+    #[test]
+    fn sigcont_continues_when_it_is_sent_and_drops_pending_stops() {
+        // SIGCONT は配られる前(送った時点)に続ける。保留中の止めるシグナルは捨てる。
+        // 止めるシグナルを送ると、保留中の SIGCONT を捨てる
+        let table = ProcessTable::new();
+        let (child, _) = process();
+        table.insert(9, child);
+        table.send(9, crate::signal::SIGTSTP);
+        table.send(9, crate::signal::SIGCONT);
+        assert_eq!(table.pending(9), crate::signal::bit(crate::signal::SIGCONT));
+        table.send(9, crate::signal::SIGTTIN);
+        assert_eq!(table.pending(9), crate::signal::bit(crate::signal::SIGTTIN));
+        assert!(table.stop_group(9, crate::signal::SIGTTIN));
+        table.send(9, crate::signal::SIGCONT);
+        assert!(!table.is_stopped(9));
+        table.exit(9, ExitStatus::Code(0));
+    }
+
     #[test]
     fn exit_turns_a_process_into_a_zombie_that_wait_collects_once() {
         let table = ProcessTable::new();
@@ -815,14 +1013,17 @@ mod tests {
         child.ppid = 1;
         table.insert(2, child);
         let taken = table.take(2).unwrap();
-        assert_eq!(table.wait_child(1, None), Ok(None));
+        assert_eq!(table.wait_child(1, None, WaitFor::default()), Ok(None));
         // 取り出されたまま終わっても、親が分かる
         drop(taken);
         table.exit(2, ExitStatus::Code(3));
         assert_eq!(
-            table.wait_child(1, None),
+            table.wait_child(1, None, WaitFor::default()),
             Ok(Some((2, ExitStatus::Code(3), (0, 0))))
         );
-        assert_eq!(table.wait_child(1, None), Err(crate::Errno::ECHILD));
+        assert_eq!(
+            table.wait_child(1, None, WaitFor::default()),
+            Err(crate::Errno::ECHILD)
+        );
     }
 }

@@ -242,15 +242,21 @@ pub fn wait4(
     rusage: u64,
 ) -> Result<u64, Errno> {
     let filter = if pid > 0 { Some(pid as u32) } else { None };
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
+    let want = crate::process::WaitFor {
+        stopped: options & WUNTRACED != 0,
+        continued: options & WCONTINUED != 0,
+    };
     let found = if options & WNOHANG != 0 {
-        PROCESSES.wait_child(p.process_id(), filter)?
+        PROCESSES.wait_child(p.process_id(), filter, want)?
     } else {
         // 子が終わるのを眠って待つ(終わった子があれば、すぐ返る)。子はプロセスのもので、
         // どのスレッドからでも待てる
         let me = p.process_id();
         Some(crate::wait::wait_event_intr(
             &[&crate::process::CHILD_WQ],
-            || PROCESSES.wait_child(me, filter).transpose(),
+            || PROCESSES.wait_child(me, filter, want).transpose(),
         )??)
     };
     let Some((child, st, (user, sys))) = found else {

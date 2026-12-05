@@ -368,6 +368,10 @@ pub(crate) fn before_return_to_user(frame: &mut TrapFrame) {
     let Some(restart) = PROCESSES.with(pid, |p| p.restart.take()) else {
         return;
     };
+    // ほかのスレッドがグループを止めた:このスレッドも、続けられるまでユーザーに戻らない
+    if PROCESSES.is_stopped(PROCESSES.group_of(pid).unwrap_or(pid)) {
+        PROCESSES.wait_while_stopped(pid);
+    }
     loop {
         let blocked = PROCESSES.with(pid, |p| p.sig_blocked).unwrap_or(0);
         let Some(sig) = PROCESSES.take_signal(pid, blocked) else {
@@ -379,6 +383,11 @@ pub(crate) fn before_return_to_user(frame: &mut TrapFrame) {
         match disposition {
             Disposition::Ignore => {}
             Disposition::Terminate => terminate(pid, sig),
+            Disposition::Stop => {
+                // ジョブ制御:グループを止めて親に知らせ、SIGCONT(か SIGKILL)まで眠る
+                PROCESSES.stop_group(PROCESSES.group_of(pid).unwrap_or(pid), sig);
+                PROCESSES.wait_while_stopped(pid);
+            }
             Disposition::Handle(act) => {
                 // SA_RESTART:ハンドラから戻ったら、中断されたシステムコールをやり直す
                 // (フレームに積む前に、pc を svc に、x0 を元に戻しておく)

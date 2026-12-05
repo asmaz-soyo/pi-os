@@ -606,7 +606,10 @@ fn wait4_reports_the_childs_cpu_time_and_adds_it_to_rusage_children() {
     p.tgid = 400;
     PROCESSES.add_thread_time(402, (5_000_000_000, 0)); // 孫(子 401 が回収する)
     PROCESSES.add_zombie(402, 401, ExitStatus::Code(0));
-    assert!(matches!(PROCESSES.wait_child(401, Some(402)), Ok(Some(_))));
+    assert!(matches!(
+        PROCESSES.wait_child(401, Some(402), Default::default()),
+        Ok(Some(_))
+    ));
     PROCESSES.add_thread_time(401, (1_500_000_000, 250_000_000)); // 子自身(終わったスレッド)
     PROCESSES.add_zombie(401, 400, ExitStatus::Code(0));
     let ru = SCRATCH + 0x100;

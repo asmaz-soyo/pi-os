@@ -158,18 +158,17 @@ fn resolv_conf(servers: &[crate::net::inet::Ipv4Address]) -> String {
     text
 }
 
-/// `/<pid>/status`。State は Linux と同じく、眠っていれば S、動いている(動ける)なら R
-fn status(
-    pid: crate::process::Pid,
-    ppid: crate::process::Pid,
-    name: &str,
-    sleeping: bool,
-) -> String {
-    let state = if sleeping {
-        "S (sleeping)"
-    } else {
-        "R (running)"
-    };
+/// State の表し方(Linux と同じ):止まっていれば T、眠っていれば S、動いている(動ける)なら R
+fn state(stopped: bool, sleeping: bool) -> &'static str {
+    match (stopped, sleeping) {
+        (true, _) => "T (stopped)",
+        (false, true) => "S (sleeping)",
+        (false, false) => "R (running)",
+    }
+}
+
+/// `/<pid>/status`
+fn status(pid: crate::process::Pid, ppid: crate::process::Pid, name: &str, state: &str) -> String {
     format!("Name:\t{name}\nState:\t{state}\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t0\t0\t0\t0\n")
 }
 
@@ -373,9 +372,15 @@ impl FileSystem for Procfs {
                 let (ppid, name) = find(pid).ok_or(Errno::ENOENT)?;
                 match parts.next() {
                     None => Ok(Arc::new(ProcDir)),
-                    Some("status") => {
-                        file(status(pid, ppid, &name, crate::sched::is_sleeping(pid)))
-                    }
+                    Some("status") => file(status(
+                        pid,
+                        ppid,
+                        &name,
+                        state(
+                            crate::process::PROCESSES.is_stopped(pid),
+                            crate::sched::is_sleeping(pid),
+                        ),
+                    )),
                     Some("exe") => Ok(Arc::new(ProcLink {
                         target: PROCESSES.exe_of(pid).ok_or(Errno::ENOENT)?,
                         magic: true,
@@ -685,7 +690,9 @@ mod tests {
 
     #[test]
     fn status_shows_whether_the_task_is_sleeping() {
-        assert!(status(5, 1, "cat", true).contains("State:\tS (sleeping)\n"));
-        assert!(status(5, 1, "cat", false).contains("State:\tR (running)\n"));
+        assert!(status(5, 1, "cat", state(false, true)).contains("State:\tS (sleeping)\n"));
+        assert!(status(5, 1, "cat", state(false, false)).contains("State:\tR (running)\n"));
+        // ジョブ制御で止まっている(眠っていても T)
+        assert!(status(5, 1, "cat", state(true, true)).contains("State:\tT (stopped)\n"));
     }
 }
