@@ -102,6 +102,7 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGPENDING: u64 = 136;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const REBOOT: u64 = 142;
     pub const SETREGID: u64 = 143;
     pub const SETGID: u64 = 144;
     pub const SETREUID: u64 = 145;
@@ -390,6 +391,7 @@ table! {
         => |p, a| result(signal::rt_sigprocmask(p, a[0], a[1], a[2], a[3]));
     nr::RT_SIGPENDING, "rt_sigpending", 2 => |p, a| result(signal::rt_sigpending(p, a[0], a[1]));
     nr::RT_SIGRETURN, "rt_sigreturn", 0 => |p, a| Action::SigReturn;
+    nr::REBOOT, "reboot", 4 => |p, a| result(misc::reboot(p, a[0], a[1], a[2]));
     nr::SETREGID, "setregid", 2 => |p, a| result(cred::setregid(p, a[0], a[1]));
     nr::SETGID, "setgid", 1 => |p, a| result(cred::setgid(p, a[0]));
     nr::SETREUID, "setreuid", 2 => |p, a| result(cred::setreuid(p, a[0], a[1]));

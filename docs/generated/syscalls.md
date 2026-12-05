@@ -84,6 +84,7 @@
 | 135 | `rt_sigprocmask` | 4 |
 | 136 | `rt_sigpending` | 2 |
 | 139 | `rt_sigreturn` | 0 |
+| 142 | `reboot` | 4 |
 | 143 | `setregid` | 2 |
 | 144 | `setgid` | 1 |
 | 145 | `setreuid` | 2 |
@@ -151,4 +152,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 145 個
+合計 146 個

@@ -101,3 +101,26 @@ fn proc_filesystems_lists_the_registered_types() {
     assert!(text.contains("\text2\n"), "{text}");
     assert!(!text.contains("nodev\text2"), "{text}");
 }
+
+#[test]
+fn reboot_is_root_only_and_checks_the_magic() {
+    const MAGIC1: u64 = 0xfee1_dead;
+    const MAGIC2: u64 = 672274793;
+    const CAD_OFF: u64 = 0;
+    let (mut p, _) = process();
+    // Ctrl-Alt-Del の設定は受け付ける(止めはしない)。マジックが違えば EINVAL
+    assert_eq!(
+        call(&mut p, nr::REBOOT, [MAGIC1, MAGIC2, CAD_OFF, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, nr::REBOOT, [1, MAGIC2, CAD_OFF, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+    // root でなければ、マジックを見る前に EPERM
+    p.cred.set_uid(1000).unwrap();
+    assert_eq!(
+        call(&mut p, nr::REBOOT, [1, 2, 3, 0, 0, 0]),
+        err(Errno::EPERM)
+    );
+}

@@ -11,6 +11,7 @@ arch-aarch64 = { path = "../../arch/aarch64" }
 kernel = { path = "../../kernel", default-features = false }
 boot = { path = "../../boot", default-features = false }
 pl011 = { path = "../../drivers/pl011" }
+bcm2835-pm = { path = "../../drivers/bcm2835-pm" }
 bcm2836-local-intc = { path = "../../drivers/bcm2836-local-intc" }
 
 [features]

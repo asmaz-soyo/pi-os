@@ -467,6 +467,16 @@ pub const GPIO_SCRIPT: &[(&str, &str)] = &[
     ("$ ", "exit\r"),
 ];
 
+/// virt で reboot(2) を確かめる入力:BusyBox の reboot -f で再起動し(PSCI の SYSTEM_RESET。
+/// QEMU はカーネルを読み直して起動し直す)、2 回目の起動のプロンプトで poweroff -f する
+/// (セミホスティングで終了コード 0)。Pi-OS の init はカーネルの中にあって PID 1 がいないので、
+/// init に頼まず reboot(2) を直接呼ぶ -f を使う
+pub const REBOOT_SCRIPT: &[(&str, &str)] = &[
+    ("$ ", "busybox reboot -f\r"),
+    ("Pi-OS booting", ""),
+    ("$ ", "busybox poweroff -f\r"),
+];
+
 /// virt でジョブ制御を確かめる入力。自作のシェルと BusyBox の ash で、Ctrl-C(\x03)で前面の
 /// ジョブを終わらせ、Ctrl-Z(\x1a)で止めて fg で続ける。キーを打つのは、ジョブが前面になってから
 /// 出す印(ready、go)を見てから。自作のシェルは空白で区切るだけなので、sh -c の中の空白は ${IFS}
@@ -551,6 +561,13 @@ fn snapshot_tests() -> Vec<Step> {
                     exit_code: 0,
                     script: to_script(JOBS_SCRIPT),
                     cmd: bsp.qemu(&bsp.kernel_elf()).with_timeout(30),
+                });
+                // 再起動して、2 回目の起動で電源を切る(2 回起動するので長めに待つ)
+                steps.push(Step::Snapshot {
+                    expected: "tests/snapshots/qemu-virt-reboot.txt".to_string(),
+                    exit_code: 0,
+                    script: to_script(REBOOT_SCRIPT),
+                    cmd: bsp.qemu(&bsp.kernel_elf()).with_timeout(60),
                 });
                 // 選べる機能(net、fat32、trace)をすべて外したカーネル
                 steps.push(Step::Run(minimal_build(bsp)));

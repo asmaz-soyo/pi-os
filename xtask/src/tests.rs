@@ -212,6 +212,11 @@ fn snapshot_plan_checks_boot_panic_and_fault_output_for_each_bsp() {
                  qemu-system-aarch64 {VIRT_ARGS} -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt",
                 JOBS_SCRIPT
             ),
+            format!(
+                "snapshot tests/snapshots/qemu-virt-reboot.txt (exit 0, script {:?}) <= timeout 60 \
+                 qemu-system-aarch64 {VIRT_ARGS} -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt",
+                REBOOT_SCRIPT
+            ),
             "cargo build -p bsp-qemu-virt --target aarch64-unknown-none --no-default-features \
              --target-dir target/minimal"
                 .to_string(),
@@ -370,6 +375,14 @@ fn shell_script_drives_the_shell_and_the_repl() {
     assert_eq!(SHELL_SCRIPT[0], ("$ ", "hello\r"));
     assert_eq!(SHELL_SCRIPT.last(), Some(&("$ ", "exit\r")));
     assert!(SHELL_SCRIPT.contains(&("qjs > ", "1+2\r")));
+}
+
+#[test]
+fn reboot_script_restarts_once_and_then_powers_off() {
+    // 1 回目のプロンプトで再起動し、起動し直したことを見てから電源を切る
+    assert_eq!(REBOOT_SCRIPT[0], ("$ ", "busybox reboot -f\r"));
+    assert_eq!(REBOOT_SCRIPT[1].0, "Pi-OS booting");
+    assert_eq!(REBOOT_SCRIPT.last(), Some(&("$ ", "busybox poweroff -f\r")));
 }
 
 #[test]

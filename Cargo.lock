@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcm2835-pm"
+version = "0.1.0"
+dependencies = [
+ "hal",
+]
+
+[[package]]
 name = "bcm2836-local-intc"
 version = "0.1.0"
 dependencies = [
@@ -56,6 +63,7 @@ name = "bsp-raspi3"
 version = "0.1.0"
 dependencies = [
  "arch-aarch64",
+ "bcm2835-pm",
  "bcm2836-local-intc",
  "boot",
  "hal",

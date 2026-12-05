@@ -88,6 +88,11 @@ impl boot::Board for Board {
     /// SGI 0(番号もそのまま 0)
     const IPI_IRQ: Option<u32> = Some(0);
 
+    /// PSCI の SYSTEM_RESET(QEMU はカーネルを読み直して起動し直す。ディスクはそのまま)
+    fn reset() -> ! {
+        arch_aarch64::cpu::psci_system_reset()
+    }
+
     fn send_ipi(cpu: usize) {
         gicv2::send_sgi(&mut *SGI_REGS.lock_irqsave(), 0, cpu);
     }

@@ -23,6 +23,7 @@ pub mod mm;
 pub mod net;
 pub mod panic;
 pub mod percpu;
+pub mod power;
 pub mod process;
 pub mod pty;
 pub mod rlimit;

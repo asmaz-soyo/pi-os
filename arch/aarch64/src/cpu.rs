@@ -162,6 +162,20 @@ pub fn id() -> usize {
     (mpidr & 0xff) as usize
 }
 
+/// PSCI の SYSTEM_RESET:機械全体を再起動する(QEMU の virt は、カーネルを読み直して起動し直す)。
+/// 戻らない(呼び出しが失敗したら止まる)
+pub fn psci_system_reset() -> ! {
+    const SYSTEM_RESET: u64 = 0x8400_0009;
+    // SAFETY: SMCCC の呼び出し。成功すれば戻ってこない
+    unsafe {
+        asm!("hvc #0",
+            inout("x0") SYSTEM_RESET => _,
+            out("x1") _, out("x2") _, out("x3") _,
+            options(nostack));
+    }
+    halt()
+}
+
 /// PSCI の CPU_ON:コア `target`(MPIDR の値)を、物理アドレス `entry` から始めさせる。
 /// QEMU の virt は EL1 で始まり、PSCI をハイパーバイザ呼び出し(hvc)で受ける。0 なら成功
 pub fn psci_cpu_on(target: u64, entry: u64, context: u64) -> i64 {

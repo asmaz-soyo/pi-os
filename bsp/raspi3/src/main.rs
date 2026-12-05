@@ -19,6 +19,8 @@ use pl011::Pl011;
 const UART_PHYS: usize = 0x3F20_1000;
 /// UART のクロック。ファームウェアの既定値(config.txt の init_uart_clock)
 const UART_CLOCK_HZ: u32 = 48_000_000;
+/// 電源管理ブロック(PM)。ウォッチドッグで再起動する
+const PM_PHYS: usize = 0x3F10_0000;
 /// BCM2836 のローカルペリフェラル(コアごとの割り込みの振り分け)
 const LOCAL_INTC_PHYS: usize = 0x4000_0000;
 
@@ -73,6 +75,14 @@ impl boot::Board for Board {
 
     /// メールボックス 0(要因のビット 4)
     const IPI_IRQ: Option<u32> = Some(bcm2836_local_intc::MAILBOX0_IRQ);
+
+    /// ウォッチドッグを 10 tick(約 160µs)で切れるように仕掛け、待つ
+    fn reset() -> ! {
+        // SAFETY: PM のレジスタ。再起動の直前にだけ触る
+        let mut pm = unsafe { MmioRegion::new(device_va(PM_PHYS)) };
+        bcm2835_pm::restart_after(&mut pm, 10);
+        arch_aarch64::cpu::halt()
+    }
 
     fn send_ipi(cpu: usize) {
         bcm2836_local_intc::send_mailbox(&mut *MAILBOX_REGS.lock_irqsave(), cpu);

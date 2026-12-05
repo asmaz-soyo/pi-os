@@ -67,6 +67,11 @@ pub trait Board: 'static {
     fn intc() -> &'static SpinLock<Self::Intc>;
     /// UART と割り込みコントローラの初期化。MMU を有効にしたあとに呼ばれる。
     fn init_devices();
+    /// 機械を再起動する(reboot(2) の RESTART)。できないボードは止まる
+    fn reset() -> ! {
+        kernel::println!("reset is not supported on {}", Self::NAME);
+        exit(0)
+    }
     /// コア `cpu` を、物理アドレス `entry` から動かし始める。できなければ false
     fn start_cpu(_cpu: usize, _entry: PhysAddr) -> bool {
         false
@@ -562,6 +567,7 @@ fn start_timer<B: Board>() {
         B::intc().lock().enable(irq);
         kernel::gpio::GPIO.use_edge_setter(B::gpio_set_edge);
     }
+    kernel::power::set_handler(power::<B>);
     kernel::time::CLOCK.start(&mut GenericTimer, B::TIMER_HZ);
     kernel::time::set_alarm(|ns| kernel::time::CLOCK.request_wake_ns(&mut GenericTimer, ns));
     kernel::time::set_counter(arch_aarch64::cpu::counter, GenericTimer.frequency());
@@ -592,6 +598,16 @@ pub fn shutdown(code: u32) -> ! {
         kernel::println!("sync failed: {e:?}");
     }
     exit(code)
+}
+
+/// reboot(2) の止め方(ファイルシステムは、呼ぶ前にシステムコールが書いている)。
+/// 停止と電源断は終了と同じ(QEMU ならセミホスティングで終わり、実機は止まる)
+fn power<B: Board>(action: kernel::power::Action) -> ! {
+    use kernel::power::Action;
+    match action {
+        Action::Halt | Action::PowerOff => exit(0),
+        Action::Restart => B::reset(),
+    }
 }
 
 pub fn exit(code: u32) -> ! {

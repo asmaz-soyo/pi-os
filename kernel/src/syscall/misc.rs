@@ -72,6 +72,23 @@ fn set_realtime(p: &Process, ns: u64) -> Result<u64, Errno> {
     Ok(0)
 }
 
+/// reboot(magic1, magic2, cmd, arg):止める・電源を切る・再起動する。root だけ(Linux の
+/// CAP_SYS_BOOT。マジックを見る前に EPERM)。止める前に、ファイルシステムの変更をディスクに書く
+/// (Linux の reboot(2) は書かない。`reboot -f` の前に sync するのはユーザーの仕事だが、
+/// init のいない Pi-OS では、ここで書いておく)
+pub fn reboot(p: &mut Process, magic1: u64, magic2: u64, cmd: u64) -> Result<u64, Errno> {
+    if p.cred.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    let Some(action) = crate::power::decode(magic1 as u32, magic2 as u32, cmd as u32)? else {
+        return Ok(0);
+    };
+    p.vfs.commit()?;
+    p.vfs.sync()?;
+    crate::block::sync_all()?;
+    match crate::power::perform(action)? {}
+}
+
 /// clock_getres(clock, res):時計の細かさ。どの時計もカウンタから作るので 1ns。`res` は NULL でもよい
 pub fn clock_getres(p: &mut Process, clock: u64, res: u64) -> Result<u64, Errno> {
     match clock {
