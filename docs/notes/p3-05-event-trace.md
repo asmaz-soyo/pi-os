@@ -23,6 +23,8 @@ $ cat /proc/pios/trace
 | `irq` | 割り込み(番号) | `IrqTable::dispatch` |
 | `fault` | ページフォールト、コピーオンライト(アドレス、時間) | `UserMemory::page_fault` / `write_fault` |
 | `disk` | 本当のディスクの読み書き(セクタ、数、時間) | `CountingDevice`(キャッシュの下) |
+| `vfs` | 名前を 1 つ探した(パスの末尾、dentry キャッシュの当たり外れ、外れたときの時間)。p3-23 で足した | `Vfs::child` |
+| `net` | リンク層のフレームの送受信(インターフェース、長さ、ARP / IPv4 / TCP などの種類)。p3-23 で足した | `DevAdapter`(smoltcp とデバイスの間) |
 
 `all` で全部。
 

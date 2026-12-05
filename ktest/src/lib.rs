@@ -407,6 +407,23 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn proc_trace_shows_vfs_lookups_and_frames() {
+            // 名前を探すたびの dentry キャッシュの当たり外れと、リンク層のフレーム。
+            // 1 度目に外れた名前は 2 度目に当たる。ループバックで閉じたポートにつなぐと、SYN と RST のフレームが行き来する
+            let script = b"echo vfs net > /proc/pios/trace
+                cat /etc/nope-pios 2> /dev/null; cat /etc/nope-pios 2> /dev/null
+                echo x | busybox nc 127.0.0.1 1 2> /dev/null
+                echo off > /proc/pios/trace; cat /proc/pios/trace > /tmp/trace
+                grep -q ' lookup /etc/nope-pios miss ENOENT (' /tmp/trace || exit 1
+                grep -q ' lookup /etc/nope-pios hit$' /tmp/trace || exit 2
+                grep -q ' net_tx if0 [0-9]* bytes ipv4/tcp$' /tmp/trace || exit 3
+                grep -q ' net_rx if0 [0-9]* bytes ipv4/tcp$' /tmp/trace || exit 4
+                ! grep -q ' syscall ' /tmp/trace";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn proc_counters_show_page_faults_and_disk_reads() {
             // 数え直してからプログラムを動かす:ページフォールトが増える。ディスクがあれば
             // (qemu-virt。raspi3 のルートはメモリの中)、ディスクの読み込みも増える

@@ -142,6 +142,7 @@ impl Net {
     /// インターフェースを足す(自作の TCP のために、TCP の raw ソケットも付ける)
     fn push(&mut self, name: &str, mut stack: Stack) -> usize {
         stack.enable_raw_tcp();
+        stack.ifindex = self.stacks.len() as u32;
         self.stacks.push(stack);
         self.names.push(String::from(name));
         self.stacks.len() - 1

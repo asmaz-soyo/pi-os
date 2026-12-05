@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hal::net::LinkType;
 
 /// 種類(カテゴリ)のビット
 pub const SYSCALL: u32 = 1 << 0;
@@ -17,14 +18,18 @@ pub const SCHED: u32 = 1 << 1;
 pub const IRQ: u32 = 1 << 2;
 pub const FAULT: u32 = 1 << 3;
 pub const DISK: u32 = 1 << 4;
-pub const ALL: u32 = SYSCALL | SCHED | IRQ | FAULT | DISK;
+pub const VFS: u32 = 1 << 5;
+pub const NET: u32 = 1 << 6;
+pub const ALL: u32 = SYSCALL | SCHED | IRQ | FAULT | DISK | VFS | NET;
 
-const NAMES: [(u32, &str); 5] = [
+const NAMES: [(u32, &str); 7] = [
     (SYSCALL, "syscall"),
     (SCHED, "sched"),
     (IRQ, "irq"),
     (FAULT, "fault"),
     (DISK, "disk"),
+    (VFS, "vfs"),
+    (NET, "net"),
 ];
 
 /// 出来事の種類。a, b, c の意味は種類ごとに違う
@@ -44,6 +49,123 @@ pub enum Kind {
     DiskRead,
     /// ディスクの書き込み:a, b, c は読み込みと同じ
     DiskWrite,
+    /// VFS が名前を 1 つ探した:a = 下位 3 ビットが結果(`LOOKUP_*`)、残りがナノ秒。
+    /// b と c = パスの末尾 16 バイト
+    Lookup,
+    /// フレームを受け取った:a = インターフェースの番号、b = 長さ、c = 種類(`frame_protocols`)
+    NetRx,
+    /// フレームを送った:a, b, c は受け取りと同じ
+    NetTx,
+}
+
+/// 名前を探した結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// dentry キャッシュにあった(ファイルシステムに聞かずに済んだ)
+    Hit,
+    /// キャッシュになく、ファイルシステムに聞いた。`found` は見つかったか
+    Miss { found: bool },
+}
+
+const LOOKUP_MISS: u64 = 1;
+const LOOKUP_FOUND: u64 = 2;
+/// パスが 16 バイトより長く、先頭を切った
+const LOOKUP_CUT: u64 = 4;
+
+/// フレームの向き
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Rx,
+    Tx,
+}
+
+/// パスの末尾 16 バイトを 2 つの数に詰める(短ければ 0 で埋める。パスに 0 のバイトは無い)
+fn pack_path(path: &str) -> (u64, u64, bool) {
+    let bytes = path.as_bytes();
+    let tail = &bytes[bytes.len().saturating_sub(16)..];
+    let mut raw = [0u8; 16];
+    raw[..tail.len()].copy_from_slice(tail);
+    let (lo, hi) = raw.split_at(8);
+    (
+        u64::from_le_bytes(lo.try_into().unwrap()),
+        u64::from_le_bytes(hi.try_into().unwrap()),
+        bytes.len() > 16,
+    )
+}
+
+fn unpack_path(b: u64, c: u64, out: &mut String) {
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&b.to_le_bytes());
+    raw[8..].copy_from_slice(&c.to_le_bytes());
+    let end = raw.iter().position(|&x| x == 0).unwrap_or(16);
+    // 切ったところが文字の途中なら、その文字の残りは飛ばす
+    let start = raw[..end].iter().take_while(|&&x| x & 0xC0 == 0x80).count();
+    *out += core::str::from_utf8(&raw[start..end]).unwrap_or("?");
+}
+
+/// 名前を探した記録
+pub fn lookup(t: u64, tid: u32, path: &str, result: Lookup, ns: u64) -> Entry {
+    let (b, c, cut) = pack_path(path);
+    let flags = match result {
+        Lookup::Hit => 0,
+        Lookup::Miss { found: false } => LOOKUP_MISS,
+        Lookup::Miss { found: true } => LOOKUP_MISS | LOOKUP_FOUND,
+    } | if cut { LOOKUP_CUT } else { 0 };
+    Entry::new(t, tid, Kind::Lookup, flags | ns << 3, b, c)
+}
+
+/// フレームの中の、リンク層の次の種類(EtherType)と IP の次の種類を `EtherType << 8 | IP` にする
+pub fn frame_protocols(link: LinkType, frame: &[u8]) -> u64 {
+    let (ether, ip) = match link {
+        LinkType::Ethernet if frame.len() >= 14 => {
+            (u16::from_be_bytes([frame[12], frame[13]]), &frame[14..])
+        }
+        LinkType::Ip => match frame.first().map(|b| b >> 4) {
+            Some(4) => (0x0800, frame),
+            Some(6) => (0x86dd, frame),
+            _ => (0, frame),
+        },
+        _ => (0, frame),
+    };
+    let proto = match ether {
+        0x0800 => ip.get(9).copied().unwrap_or(0),
+        0x86dd => ip.get(6).copied().unwrap_or(0),
+        _ => 0,
+    };
+    (ether as u64) << 8 | proto as u64
+}
+
+/// フレームの記録
+pub fn frame(t: u64, tid: u32, ifindex: u32, dir: Dir, link: LinkType, bytes: &[u8]) -> Entry {
+    let kind = match dir {
+        Dir::Rx => Kind::NetRx,
+        Dir::Tx => Kind::NetTx,
+    };
+    let protocols = frame_protocols(link, bytes);
+    Entry::new(t, tid, kind, ifindex as u64, bytes.len() as u64, protocols)
+}
+
+fn write_protocols(protocols: u64, out: &mut String) {
+    let ether = match protocols >> 8 {
+        0x0800 => "ipv4",
+        0x86dd => "ipv6",
+        0x0806 => "arp",
+        _ => {
+            let _ = write!(out, "ether {:#06x}", protocols >> 8);
+            return;
+        }
+    };
+    *out += ether;
+    if ether == "arp" {
+        return;
+    }
+    let _ = match protocols & 0xff {
+        1 => write!(out, "/icmp"),
+        6 => write!(out, "/tcp"),
+        17 => write!(out, "/udp"),
+        58 => write!(out, "/icmpv6"),
+        n => write!(out, "/{n}"),
+    };
 }
 
 impl Kind {
@@ -54,6 +176,8 @@ impl Kind {
             Kind::Irq => IRQ,
             Kind::PageFault | Kind::CowFault => FAULT,
             Kind::DiskRead | Kind::DiskWrite => DISK,
+            Kind::Lookup => VFS,
+            Kind::NetRx | Kind::NetTx => NET,
         }
     }
 }
@@ -127,6 +251,24 @@ impl Entry {
                 self.b,
                 us(self.c)
             ),
+            Kind::Lookup => {
+                *out += "lookup ";
+                if self.a & LOOKUP_CUT != 0 {
+                    *out += "…";
+                }
+                unpack_path(self.b, self.c, out);
+                match (self.a & LOOKUP_MISS != 0, self.a & LOOKUP_FOUND != 0) {
+                    (false, _) => writeln!(out, " hit"),
+                    (true, true) => writeln!(out, " miss ({}us)", us(self.a >> 3)),
+                    (true, false) => writeln!(out, " miss ENOENT ({}us)", us(self.a >> 3)),
+                }
+            }
+            Kind::NetRx | Kind::NetTx => {
+                let dir = if self.kind == Kind::NetRx { "rx" } else { "tx" };
+                let _ = write!(out, "net_{dir} if{} {} bytes ", self.a, self.b);
+                write_protocols(self.c, out);
+                writeln!(out)
+            }
         };
     }
 }
@@ -263,6 +405,34 @@ pub fn record_syscall(tid: u32, nr: u64, arg: u64, ret: u64, ns: u64) {
     }
 }
 
+/// VFS が名前 `path` を探した(`ns` はファイルシステムに聞いた時間)
+pub fn record_lookup(path: &str, result: Lookup, ns: u64) {
+    if enabled(Kind::Lookup) {
+        push(lookup(
+            crate::time::now_ns(),
+            crate::sched::current(),
+            path,
+            result,
+            ns,
+        ));
+    }
+}
+
+/// インターフェース `ifindex` でフレームを送った・受け取った
+pub fn record_frame(ifindex: u32, dir: Dir, link: LinkType, bytes: &[u8]) {
+    if enabled(Kind::NetRx) {
+        let e = frame(
+            crate::time::now_ns(),
+            crate::sched::current(),
+            ifindex,
+            dir,
+            link,
+            bytes,
+        );
+        push(e);
+    }
+}
+
 fn push(e: Entry) {
     // 割り込みの中からも書くので、割り込みを止めてロックする
     RING.lock_irqsave().push(e);
@@ -355,9 +525,57 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_keeps_the_end_of_the_path() {
+        // パスは記録の b と c に、末尾の 16 バイトを詰めて入れる(長ければ先頭を … にする)
+        let mut r = ring();
+        r.start(VFS);
+        r.push(lookup(0, 3, "/bin/sh", Lookup::Hit, 0));
+        r.push(lookup(
+            0,
+            3,
+            "/usr/lib/python3.15/os.py",
+            Lookup::Miss { found: true },
+            42_000,
+        ));
+        r.push(lookup(0, 3, "/nope", Lookup::Miss { found: false }, 7_000));
+        let text = r.render(|_| None);
+        assert!(text.contains("3 lookup /bin/sh hit\n"), "{text}");
+        assert!(
+            text.contains("3 lookup …python3.15/os.py miss (42us)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("3 lookup /nope miss ENOENT (7us)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_frame_shows_its_interface_length_and_protocols() {
+        let mut r = ring();
+        r.start(NET);
+        let mut tcp = [0u8; 54];
+        tcp[12..14].copy_from_slice(&[0x08, 0x00]); // IPv4
+        tcp[14 + 9] = 6; // TCP
+        r.push(frame(0, 2, 1, Dir::Rx, LinkType::Ethernet, &tcp));
+        let mut arp = [0u8; 42];
+        arp[12..14].copy_from_slice(&[0x08, 0x06]);
+        r.push(frame(0, 2, 1, Dir::Tx, LinkType::Ethernet, &arp));
+        let mut ping = [0u8; 84];
+        ping[0] = 0x45; // IP のリンク(ループバック):先頭が IP のヘッダ
+        ping[9] = 1;
+        r.push(frame(0, 2, 0, Dir::Tx, LinkType::Ip, &ping));
+        let text = r.render(|_| None);
+        assert!(text.contains("2 net_rx if1 54 bytes ipv4/tcp\n"), "{text}");
+        assert!(text.contains("2 net_tx if1 42 bytes arp\n"), "{text}");
+        assert!(text.contains("2 net_tx if0 84 bytes ipv4/icmp\n"), "{text}");
+    }
+
+    #[test]
     fn categories_are_parsed_from_words() {
         assert_eq!(parse_categories("syscall sched\n"), Ok(SYSCALL | SCHED));
         assert_eq!(parse_categories("all"), Ok(ALL));
+        assert_eq!(parse_categories("vfs net"), Ok(VFS | NET));
         assert_eq!(parse_categories("off"), Ok(0));
         assert_eq!(parse_categories("0"), Ok(0));
         assert_eq!(parse_categories("bogus"), Err(crate::Errno::EINVAL));

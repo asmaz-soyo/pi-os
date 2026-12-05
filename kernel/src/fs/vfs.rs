@@ -867,12 +867,24 @@ impl Vfs {
         name: &str,
         next: &str,
     ) -> Result<(Arc<dyn File>, FileKind), Errno> {
-        if let Some(hit) = self.dentries.lock().get(next) {
-            return hit.clone().ok_or(Errno::ENOENT);
+        use crate::trace::{Lookup, record_lookup};
+        let hit = self.dentries.lock().get(next).cloned();
+        if let Some(hit) = hit {
+            record_lookup(next, Lookup::Hit, 0);
+            return hit.ok_or(Errno::ENOENT);
         }
         let (fs, inner) = self.resolve(next)?;
         let (parent_fs, parent_inner) = self.resolve(cur)?;
+        let started = crate::time::now_ns();
         let found = self.find(fs, inner, parent_fs, parent_inner, cur_file, name);
+        let took = crate::time::now_ns().saturating_sub(started);
+        record_lookup(
+            next,
+            Lookup::Miss {
+                found: found.is_ok(),
+            },
+            took,
+        );
         let entry = match found {
             Ok(file) => {
                 // 種類は変わらないので、実体と一緒に覚える(たどるたびに inode を読まずに済む)

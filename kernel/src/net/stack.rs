@@ -8,6 +8,7 @@
 //! 送るべきもの(データ、ACK、再送)をデバイスに渡す。
 
 use super::capture::Capture;
+use crate::trace::Dir;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -32,6 +33,8 @@ pub fn instant(now_ns: u64) -> Instant {
 struct DevAdapter<'a> {
     dev: &'a mut dyn NetDev,
     capture: &'a mut Capture,
+    /// インターフェースの番号(トレースに出す)
+    ifindex: u32,
 }
 
 /// 受け取ったフレーム(すでに読んで、記録してある)
@@ -42,6 +45,7 @@ struct TxToken<'a> {
     dev: &'a mut dyn NetDev,
     capture: &'a mut Capture,
     at: Instant,
+    ifindex: u32,
 }
 
 impl phy::RxToken for RxToken {
@@ -55,6 +59,7 @@ impl phy::TxToken for TxToken<'_> {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
         self.capture.record(self.at.total_micros() as u64, &buf);
+        crate::trace::record_frame(self.ifindex, Dir::Tx, self.dev.link_type(), &buf);
         // 送れなかったフレームは捨てる(TCP なら再送される)
         let _ = self.dev.send(&buf);
         r
@@ -85,10 +90,12 @@ impl Device for DevAdapter<'_> {
             Ok(Some(n)) => {
                 buf.truncate(n);
                 self.capture.record(t.total_micros() as u64, &buf);
+                crate::trace::record_frame(self.ifindex, Dir::Rx, self.dev.link_type(), &buf);
                 let tx = TxToken {
                     dev: &mut *self.dev,
                     capture: &mut *self.capture,
                     at: t,
+                    ifindex: self.ifindex,
                 };
                 Some((RxToken(buf), tx))
             }
@@ -101,6 +108,7 @@ impl Device for DevAdapter<'_> {
             dev: &mut *self.dev,
             capture: &mut *self.capture,
             at: t,
+            ifindex: self.ifindex,
         })
     }
 
@@ -128,6 +136,8 @@ pub struct Stack {
     pub capture: Capture,
     /// TCP の raw ソケット(自作の TCP が使う。smoltcp はこれが受けた TCP には RST を返さない)
     raw: Option<SocketHandle>,
+    /// インターフェースの番号(`Net` に入れたときに決まる)
+    pub ifindex: u32,
 }
 
 impl Stack {
@@ -145,6 +155,7 @@ impl Stack {
             &mut DevAdapter {
                 dev: &mut *dev,
                 capture: &mut capture,
+                ifindex: 0,
             },
             instant(now_ns),
         );
@@ -161,6 +172,7 @@ impl Stack {
             dns: Vec::new(),
             capture,
             raw: None,
+            ifindex: 0,
         }
     }
 
@@ -248,6 +260,7 @@ impl Stack {
             &mut DevAdapter {
                 dev: &mut *self.dev,
                 capture: &mut self.capture,
+                ifindex: self.ifindex,
             },
             &mut self.sockets,
         );
