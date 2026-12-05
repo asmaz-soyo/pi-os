@@ -355,7 +355,7 @@ pub fn plan(task: Task) -> Vec<Step> {
             from,
             to,
         }],
-        Task::Test(TestKind::Host) => vec![Step::Run(host_tests())],
+        Task::Test(TestKind::Host) => host_tests(),
         Task::Test(TestKind::Qemu(bsp)) => qemu_test_steps(bsp),
         Task::Test(TestKind::Snapshot) => snapshot_tests(),
         Task::Test(TestKind::Compat) => compat_test(),
@@ -375,7 +375,7 @@ pub fn plan(task: Task) -> Vec<Step> {
                     "clippy", "-p", krate, "--target", TARGET, "--", "-D", "warnings",
                 ]))
             }));
-            steps.push(Step::Run(host_tests()));
+            steps.extend(host_tests());
             steps.extend(Bsp::ALL.iter().flat_map(|&bsp| qemu_test_steps(bsp)));
             steps.extend(snapshot_tests());
             steps.extend(compat_test());
@@ -437,10 +437,20 @@ fn exclude_target_only() -> Vec<String> {
         .collect()
 }
 
-fn host_tests() -> Cmd {
+/// ホストの単体テスト。カーネルは、選べる機能(net、fat32、trace)を外しても通ることも確かめる
+fn host_tests() -> Vec<Step> {
     let mut args = vec!["test".to_string(), "--workspace".to_string()];
     args.extend(exclude_target_only());
-    Cmd::cargo(&args)
+    vec![
+        Step::Run(Cmd::cargo(&args)),
+        Step::Run(Cmd::cargo(&[
+            "test",
+            "-p",
+            "kernel",
+            "--lib",
+            "--no-default-features",
+        ])),
+    ]
 }
 
 fn qemu_test_steps(bsp: Bsp) -> Vec<Step> {
@@ -569,6 +579,14 @@ fn snapshot_tests() -> Vec<Step> {
                     script: to_script(JOBS_SCRIPT),
                     cmd: bsp.qemu(&bsp.kernel_elf()).with_timeout(30),
                 });
+                // 選べる機能(net、fat32、trace)をすべて外したカーネル
+                steps.push(Step::Run(minimal_build(bsp)));
+                steps.push(Step::Snapshot {
+                    expected: "tests/snapshots/qemu-virt-minimal.txt".to_string(),
+                    exit_code: 0,
+                    script: to_script(MINIMAL_SCRIPT),
+                    cmd: bsp.qemu(&minimal_elf(bsp)).with_timeout(30),
+                });
             }
             steps
         })
@@ -587,6 +605,31 @@ fn snapshot_tests() -> Vec<Step> {
         }])
         .collect()
 }
+
+/// 機能を外したカーネルの置き場所(ふだんのビルドのキャッシュと混ぜない)
+const MINIMAL_TARGET_DIR: &str = "target/minimal";
+
+/// `net`・`fat32`・`trace` をすべて外したカーネルのビルド
+pub fn minimal_build(bsp: Bsp) -> Cmd {
+    let mut build = kernel_build(bsp);
+    build
+        .args
+        .extend(["--no-default-features", "--target-dir", MINIMAL_TARGET_DIR].map(String::from));
+    build
+}
+
+pub fn minimal_elf(bsp: Bsp) -> String {
+    format!("{MINIMAL_TARGET_DIR}/{TARGET}/debug/{}", bsp.crate_name())
+}
+
+/// 機能を外したカーネルで:TCP/IP のソケットは作れない、/boot(FAT32)は無い、トレースは無い。
+/// それでも JS は動く
+pub const MINIMAL_SCRIPT: &[(&str, &str)] = &[
+    ("$ ", "busybox nc 127.0.0.1 1\r"),
+    ("$ ", "ls /boot\r"),
+    ("$ ", "cat /proc/pios/trace\r"),
+    ("$ ", "exit\r"),
+];
 
 fn target_builds() -> Vec<Step> {
     let mut steps: Vec<Step> = TARGET_CRATES
@@ -613,6 +656,8 @@ fn hardware_image() -> Vec<Step> {
         "--target",
         TARGET,
         "--no-default-features",
+        "--features",
+        "full",
         "--target-dir",
         "target/hw",
     ]);

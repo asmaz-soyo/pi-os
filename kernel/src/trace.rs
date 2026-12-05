@@ -4,8 +4,10 @@
 //! `cat /proc/pios/trace` で読む。`echo off > /proc/pios/trace` で止める(記録は残る)。
 //! 止まっている間の記録の呼び出しは、アトミックな数を 1 つ読むだけで帰る。
 //! バッファはヒープでなく静的な領域にあり、いっぱいになったら古いものから上書きする。
+//!
+//! `trace` feature を外すと、バッファも `/proc/pios/trace` もなくなり、記録の呼び出しは
+//! 何もしない(`enabled` がいつも false なので、コンパイラが呼び出しごと消す)。
 
-use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -372,15 +374,17 @@ pub fn parse_categories(text: &str) -> Result<u32, crate::Errno> {
 }
 
 /// 記録の数(1 つ 56 バイトで 112KB)
+#[cfg(feature = "trace")]
 const CAPACITY: usize = 2048;
 
-static RING: SpinLock<Ring<CAPACITY>> = SpinLock::new(Ring::new());
+#[cfg(feature = "trace")]
+static RING: crate::sync::SpinLock<Ring<CAPACITY>> = crate::sync::SpinLock::new(Ring::new());
 /// RING の categories の写し(止まっているときにロックを取らないため)
 static ENABLED: AtomicU32 = AtomicU32::new(0);
 
 /// `kind` の種類を記録しているか
 pub fn enabled(kind: Kind) -> bool {
-    ENABLED.load(Ordering::Relaxed) & kind.category() != 0
+    cfg!(feature = "trace") && ENABLED.load(Ordering::Relaxed) & kind.category() != 0
 }
 
 /// 今のタスクの出来事として記録する(スケジューラのロックを持っているときは `record_as`)
@@ -435,10 +439,14 @@ pub fn record_frame(ifindex: u32, dir: Dir, link: LinkType, bytes: &[u8]) {
 
 fn push(e: Entry) {
     // 割り込みの中からも書くので、割り込みを止めてロックする
+    #[cfg(feature = "trace")]
     RING.lock_irqsave().push(e);
+    #[cfg(not(feature = "trace"))]
+    let _ = e;
 }
 
 /// 前の記録を消して `categories` を記録し始める(0 なら止める。記録は読める)
+#[cfg(feature = "trace")]
 pub fn start(categories: u32) {
     let mut ring = RING.lock_irqsave();
     if categories == 0 {
@@ -450,6 +458,7 @@ pub fn start(categories: u32) {
 }
 
 /// /proc/pios/trace の中身
+#[cfg(feature = "trace")]
 pub fn render_all() -> String {
     // ロックの中では写すだけにして、文字にするのは外で(割り込みを長く止めない)
     let (entries, lost, categories) = {

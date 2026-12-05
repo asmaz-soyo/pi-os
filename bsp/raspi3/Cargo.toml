@@ -8,14 +8,19 @@ publish = false
 [dependencies]
 hal = { path = "../../hal" }
 arch-aarch64 = { path = "../../arch/aarch64" }
-kernel = { path = "../../kernel" }
-boot = { path = "../../boot" }
+kernel = { path = "../../kernel", default-features = false }
+boot = { path = "../../boot", default-features = false }
 pl011 = { path = "../../drivers/pl011" }
 bcm2836-local-intc = { path = "../../drivers/bcm2836-local-intc" }
 
 [features]
-# QEMU で使うビルドではセミホスティングで終了する。実機用は --no-default-features で外す
-default = ["semihosting"]
+# QEMU で使うビルドではセミホスティングで終了する。選べる機能(net、fat32、trace)は full に
+# まとめる。実機用は --no-default-features --features full(セミホスティングだけを外す)
+default = ["semihosting", "full"]
+full = ["net", "fat32", "trace"]
+net = ["boot/net"]
+fat32 = ["boot/fat32"]
+trace = ["boot/trace"]
 semihosting = ["boot/semihosting"]
 # 起動後にわざとパニックする(パニックの報告のスナップショットテスト用)
 panic-demo = []

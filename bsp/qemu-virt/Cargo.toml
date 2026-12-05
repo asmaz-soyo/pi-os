@@ -8,14 +8,20 @@ publish = false
 [dependencies]
 hal = { path = "../../hal" }
 arch-aarch64 = { path = "../../arch/aarch64" }
-kernel = { path = "../../kernel" }
+kernel = { path = "../../kernel", default-features = false }
 # virt は QEMU でしか動かないので、常にセミホスティングで終了する
-boot = { path = "../../boot", features = ["semihosting"] }
+boot = { path = "../../boot", default-features = false, features = ["semihosting"] }
 pl011 = { path = "../../drivers/pl011" }
 gicv2 = { path = "../../drivers/gicv2" }
 pl061 = { path = "../../drivers/pl061" }
 
 [features]
+# 選べる機能(kernel の feature)。--no-default-features で全部外せる
+default = ["full"]
+full = ["net", "fat32", "trace"]
+net = ["boot/net"]
+fat32 = ["boot/fat32"]
+trace = ["boot/trace"]
 # 起動後にわざとパニックする(パニックの報告のスナップショットテスト用)
 panic-demo = []
 # 起動後にわざと未定義命令を実行する(未処理の例外の報告のスナップショットテスト用)

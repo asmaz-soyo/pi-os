@@ -7,11 +7,11 @@ publish = false
 
 [dependencies]
 hal = { path = "../hal" }
-kernel = { path = "../kernel" }
+kernel = { path = "../kernel", default-features = false }
 arch-aarch64 = { path = "../arch/aarch64" }
 userland = { path = "../user" }
 virtio-blk = { path = "../drivers/virtio-blk" }
-virtio-net = { path = "../drivers/virtio-net" }
+virtio-net = { path = "../drivers/virtio-net", optional = true }
 devicetree = { path = "../drivers/devicetree" }
 spin = { version = "0.9", default-features = false, features = ["once"] }
 
@@ -20,6 +20,10 @@ test = false
 bench = false
 
 [features]
+default = ["net", "fat32", "trace"]
+net = ["kernel/net", "dep:virtio-net"]
+fat32 = ["kernel/fat32"]
+trace = ["kernel/trace"]
 # システムコールを呼ばれるたびに表示する(cargo xtask run --trace syscall)
 trace-syscalls = []
 # QEMU のセミホスティングで終了する(実機では使えないので外す)

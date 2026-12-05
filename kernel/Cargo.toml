@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 hal = { path = "../hal" }
 # TCP/IP スタック(ネットワークの最初の実装。あとで自作の TCP と差し替えて比べる)
-smoltcp = { version = "0.14", default-features = false, features = [
+smoltcp = { version = "0.14", optional = true, default-features = false, features = [
     "alloc",
     "medium-ethernet",
     "medium-ip",
@@ -20,6 +20,16 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-dhcpv4",
 ] }
 spin = { version = "0.9", default-features = false, features = ["spin_mutex", "use_ticket_mutex", "once"] }
+
+[features]
+# ビルドするときに選べる機能。既定ではすべて入れる(外すと小さいカーネルになる)
+default = ["net", "fat32", "trace"]
+# TCP/IP(smoltcp、自作の TCP、ネットワークのインターフェース)。AF_UNIX はいつも入る
+net = ["dep:smoltcp"]
+# FAT32(SD カードの /boot)
+fat32 = []
+# イベントトレース(/proc/pios/trace)。外すと記録の呼び出しは何もしない
+trace = []
 
 [dev-dependencies]
 hal = { path = "../hal", features = ["mock"] }

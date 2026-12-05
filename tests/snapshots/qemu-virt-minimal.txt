@@ -1,0 +1,26 @@
+devicetree: 62 nodes, RAM 0x40000000..0x48000000 (128 MiB)
+virtio-blk: /dev/vda, 595968 sectors
+smp: 4 cpus online
+Pi-OS booting on qemu-virt
+Hello from Pi-OS
+timer: 10 ticks at 100 Hz
+ext2: /dev/vda2 mounted on /
+Hello from user space!
+init: /bin/hello exited with status 0
+Hello from musl! argc=1 argv[0]=/bin/hello_musl
+Welcome to Pi-OS!
+malloc ok
+init: /bin/hello_musl exited with status 0
+Hello from JS
+init: /bin/qjs exited with status 0
+pi-os:/$ busybox nc 127.0.0.1 1
+nc: socket: Address family not supported by protocol
+[exit 1]
+pi-os:/$ ls /boot
+/boot: No such file or directory
+[exit 1]
+pi-os:/$ cat /proc/pios/trace
+/proc/pios/trace: No such file or directory
+[exit 1]
+pi-os:/$ exit
+init: /bin/sh exited with status 1

@@ -150,6 +150,7 @@ fn interrupts(counts: &[(u32, &str, [usize; crate::percpu::MAX_CPUS])], cpus: us
 }
 
 /// /proc/pios/resolv.conf:DHCP でもらった DNS サーバー(`/etc/resolv.conf` がここを指す)
+#[cfg(feature = "net")]
 fn resolv_conf(servers: &[crate::net::inet::Ipv4Address]) -> String {
     let mut text = String::new();
     for s in servers {
@@ -207,6 +208,7 @@ fn find(pid: crate::process::Pid) -> Option<(crate::process::Pid, String)> {
 }
 
 /// 自作の TCP の一覧(`/pios/tcp`)
+#[cfg(feature = "net")]
 pub fn tcp_table(
     rows: &[(
         crate::net::tcp::conn::Endpoint,
@@ -295,9 +297,9 @@ impl FileSystem for Procfs {
     fn lookup(&self, path: &str) -> Result<Arc<dyn File>, Errno> {
         let path = resolve_self(path);
         match path.as_str() {
-            "/" | "/pios" | "/pios/net" | "/sys" | "/sys/net" | "/sys/net/pios" => {
-                Ok(Arc::new(ProcDir))
-            }
+            "/" | "/pios" => Ok(Arc::new(ProcDir)),
+            #[cfg(feature = "net")]
+            "/pios/net" | "/sys" | "/sys/net" | "/sys/net/pios" => Ok(Arc::new(ProcDir)),
             // Linux と同じく、今のプロセス(とスレッド)の番号を指すシンボリックリンク
             "/self" => Ok(Arc::new(ProcLink {
                 target: format!("{}", self_pid()),
@@ -307,10 +309,12 @@ impl FileSystem for Procfs {
                 target: format!("{}", crate::sched::current()),
                 magic: false,
             })),
+            #[cfg(feature = "net")]
             "/sys/net/pios/tcp" => Ok(Arc::new(SysFile {
                 get: || String::from(crate::net::inet::default_tcp()),
                 set: crate::net::inet::set_default_tcp,
             })),
+            #[cfg(feature = "net")]
             "/pios/tcp" => file(tcp_table(&crate::net::inet::own_tcp_table())),
             "/uptime" => file(uptime()),
             "/meminfo" => file(meminfo()),
@@ -343,6 +347,7 @@ impl FileSystem for Procfs {
                     Ok(())
                 },
             })),
+            #[cfg(feature = "trace")]
             "/pios/trace" => Ok(Arc::new(SysFile {
                 get: || {
                     let mut t = crate::trace::render_all();
@@ -355,7 +360,9 @@ impl FileSystem for Procfs {
                     Ok(())
                 },
             })),
+            #[cfg(feature = "net")]
             "/pios/resolv.conf" => file(resolv_conf(&crate::net::inet::dns_servers())),
+            #[cfg(feature = "net")]
             other if other.starts_with("/pios/net/") => {
                 let name = other["/pios/net/".len()..]
                     .strip_suffix(".pcap")
@@ -403,27 +410,40 @@ impl FileSystem for Procfs {
                 entries.push(entry("pios", FileKind::Directory));
                 entries.push(entry("self", FileKind::Symlink));
                 entries.push(entry("thread-self", FileKind::Symlink));
-                entries.push(entry("sys", FileKind::Directory));
+                if cfg!(feature = "net") {
+                    entries.push(entry("sys", FileKind::Directory));
+                }
                 for (pid, _, _) in PROCESSES.infos() {
                     entries.push(entry(&format!("{pid}"), FileKind::Directory));
                 }
                 Ok(entries)
             }
+            #[cfg(feature = "net")]
             "/pios/net" => Ok(crate::net::inet::interface_names()
                 .iter()
                 .map(|n| entry(&format!("{n}.pcap"), FileKind::Regular))
                 .collect()),
-            "/pios" => Ok(alloc::vec![
-                entry("net", FileKind::Directory),
-                entry("resolv.conf", FileKind::Regular),
-                entry("tcp", FileKind::Regular),
-                entry("syscalls", FileKind::Regular),
-                entry("counters", FileKind::Regular),
-                entry("trace", FileKind::Regular),
-                entry("unimplemented", FileKind::Regular),
-            ]),
+            "/pios" => {
+                let mut entries = alloc::vec![
+                    entry("syscalls", FileKind::Regular),
+                    entry("counters", FileKind::Regular),
+                    entry("unimplemented", FileKind::Regular),
+                ];
+                if cfg!(feature = "net") {
+                    entries.push(entry("net", FileKind::Directory));
+                    entries.push(entry("resolv.conf", FileKind::Regular));
+                    entries.push(entry("tcp", FileKind::Regular));
+                }
+                if cfg!(feature = "trace") {
+                    entries.push(entry("trace", FileKind::Regular));
+                }
+                Ok(entries)
+            }
+            #[cfg(feature = "net")]
             "/sys" => Ok(alloc::vec![entry("net", FileKind::Directory)]),
+            #[cfg(feature = "net")]
             "/sys/net" => Ok(alloc::vec![entry("pios", FileKind::Directory)]),
+            #[cfg(feature = "net")]
             "/sys/net/pios" => Ok(alloc::vec![entry("tcp", FileKind::Regular)]),
             other => {
                 let pid: crate::process::Pid = other
@@ -531,6 +551,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn resolv_conf_lists_one_nameserver_per_line() {
         use crate::net::inet::Ipv4Address;
         let text = resolv_conf(&[Ipv4Address::new(10, 0, 2, 3), Ipv4Address::new(1, 1, 1, 1)]);
@@ -548,6 +569,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn each_interface_has_a_pcap_file() {
         let fs = Procfs::new();
         let names: std::vec::Vec<String> = fs
@@ -608,6 +630,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "trace")]
     fn the_trace_is_switched_by_writing_category_names() {
         let fs = Procfs::new();
         assert!(
@@ -632,6 +655,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn the_default_tcp_can_be_read_and_switched_through_sys() {
         let fs = Procfs::new();
         // 既定は smoltcp。ほかのテストと共有なので、ここでは今と同じ値を書くことと、だめな値だけを試す
@@ -658,6 +682,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn own_tcp_connections_are_listed() {
         use crate::net::tcp::conn::Endpoint;
         use core::net::Ipv4Addr;

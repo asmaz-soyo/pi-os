@@ -39,13 +39,16 @@ const MAKE_DISK: &str = "make disk target/virt-disk.img";
 const RASPI3_ARGS: &str = "-M raspi3b -nographic -semihosting";
 /// 実機用のビルド(セミホスティングなし、別の target ディレクトリ)
 const HW_BUILD: &str = "cargo build -p bsp-raspi3 --target aarch64-unknown-none \
-    --no-default-features --target-dir target/hw";
+    --no-default-features --features full --target-dir target/hw";
 const KERNEL8_IMG: &str = "llvm-objcopy -O binary target/hw/aarch64-unknown-none/debug/bsp-raspi3 \
     target/hw/kernel8.img";
 
 fn host_test() -> String {
     format!("cargo test --workspace {EXCLUDES}")
 }
+
+/// 選べる機能を外したカーネルのホストのテスト
+const MINIMAL_HOST_TEST: &str = "cargo test -p kernel --lib --no-default-features";
 
 fn qemu_test(krate: &str, args: &str) -> String {
     format!(
@@ -158,7 +161,10 @@ fn build_plan_builds_target_crates_and_raspi3_image() {
 
 #[test]
 fn host_test_plan_skips_target_only_crates() {
-    assert_eq!(displays(&plan(Task::Test(TestKind::Host))), [host_test()]);
+    assert_eq!(
+        displays(&plan(Task::Test(TestKind::Host))),
+        [host_test(), MINIMAL_HOST_TEST.to_string()]
+    );
 }
 
 #[test]
@@ -206,6 +212,14 @@ fn snapshot_plan_checks_boot_panic_and_fault_output_for_each_bsp() {
                  qemu-system-aarch64 {VIRT_ARGS} -kernel target/aarch64-unknown-none/debug/bsp-qemu-virt",
                 JOBS_SCRIPT
             ),
+            "cargo build -p bsp-qemu-virt --target aarch64-unknown-none --no-default-features \
+             --target-dir target/minimal"
+                .to_string(),
+            format!(
+                "snapshot tests/snapshots/qemu-virt-minimal.txt (exit 0, script {:?}) <= timeout 30 \
+                 qemu-system-aarch64 {VIRT_ARGS} -kernel target/minimal/aarch64-unknown-none/debug/bsp-qemu-virt",
+                MINIMAL_SCRIPT
+            ),
             build("bsp-raspi3"),
             snapshot("raspi3", 0, "bsp-raspi3", RASPI3_ARGS),
             build_demo("bsp-raspi3", "panic"),
@@ -249,6 +263,7 @@ fn ci_plan_runs_checks_then_all_test_layers_then_builds() {
     ];
     want.extend(ALL_TARGET.iter().map(|k| clippy(k)));
     want.push(host_test());
+    want.push(MINIMAL_HOST_TEST.to_string());
     want.push(MAKE_DISK.to_string());
     want.push(qemu_test("bsp-qemu-virt", VIRT_RUNNER_ARGS));
     want.push(qemu_test("bsp-raspi3", RASPI3_ARGS));
@@ -431,4 +446,27 @@ fn disk_get_copies_a_file_out_of_the_virt_disk() {
         ["copy /eth0.pcap from target/virt-disk.img to target/eth0.pcap"]
     );
     assert!(parse(&["disk-get", "/eth0.pcap"]).is_err());
+}
+
+#[test]
+fn the_minimal_kernel_drops_every_optional_feature_in_its_own_target_dir() {
+    let build = minimal_build(Bsp::QemuVirt);
+    assert!(build.args.iter().any(|a| a == "--no-default-features"));
+    assert!(minimal_elf(Bsp::QemuVirt).starts_with("target/minimal/"));
+    let steps = snapshot_tests();
+    assert!(steps.iter().any(|s| matches!(s,
+        Step::Snapshot { expected, .. } if expected == "tests/snapshots/qemu-virt-minimal.txt")));
+}
+
+#[test]
+fn the_hardware_image_keeps_the_optional_features() {
+    // 実機用は semihosting だけを外す(net、fat32、trace は残す)
+    let Step::Run(build) = &hardware_image()[0] else {
+        panic!("the first step builds")
+    };
+    let args = build.args.join(" ");
+    assert!(
+        args.contains("--no-default-features --features full"),
+        "{args}"
+    );
 }

@@ -4,6 +4,7 @@ pub mod devfs;
 pub mod epoll;
 pub mod eventfd;
 pub mod ext2;
+#[cfg(feature = "fat32")]
 pub mod fat32;
 pub mod flock;
 pub mod initramfs;

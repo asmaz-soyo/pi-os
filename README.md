@@ -88,4 +88,6 @@ TCP は smoltcp と自作(`kernel/src/net/tcp/`)の 2 つがあり、Pi-OS の�
 
 パケットを見るには、Pi-OS の中で `cp /proc/pios/net/eth0.pcap /eth0.pcap` としてから終わり、`cargo xtask disk-get /eth0.pcap target/eth0.pcap` で取り出して Wireshark か `tcpdump -nr` で開く(`docs/notes/p2-68-pcap.md`)。
 
+ビルドするときに機能を選べる(Cargo の feature。既定ではすべて入る):`net`(TCP/IP。smoltcp、自作の TCP、virtio-net。AF_UNIX はいつも入る)、`fat32`(`/boot`)、`trace`(`/proc/pios/trace`)。`cargo build -p bsp-qemu-virt --target aarch64-unknown-none --no-default-features --features net` のように選ぶ。全部外したカーネルが起動して JS を動かせることは、スナップショット `qemu-virt-minimal` で確かめている(`docs/notes/p3-25-cargo-features.md`)。
+
 実機用のイメージは `cargo xtask build` で `target/hw/kernel8.img` にできる(セミホスティングを外したビルド。終わると「system halted」と出して止まる)。

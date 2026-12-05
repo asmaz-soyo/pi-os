@@ -10,11 +10,18 @@
 //! socketpair(...)      ─┘
 //! ```
 
+// TCP/IP は `net` feature のときだけ(AF_UNIX はいつも)
+#[cfg(feature = "net")]
 pub mod capture;
+#[cfg(feature = "net")]
 pub mod dev;
+#[cfg(feature = "net")]
 pub mod inet;
+#[cfg(feature = "net")]
 pub mod loopback;
+#[cfg(feature = "net")]
 pub mod stack;
+#[cfg(feature = "net")]
 pub mod tcp;
 pub mod unix;
 
@@ -161,7 +168,10 @@ pub trait Namespace {
 }
 
 /// 最初から入っているファミリー
+#[cfg(feature = "net")]
 static BUILTIN: [(u32, &dyn ProtocolFamily); 2] = [(AF_UNIX, &unix::Unix), (AF_INET, &inet::Inet)];
+#[cfg(not(feature = "net"))]
+static BUILTIN: [(u32, &dyn ProtocolFamily); 1] = [(AF_UNIX, &unix::Unix)];
 
 /// あとから登録したファミリー(ネットワークスタックが起動時に足す)。
 /// 実装はずっと生きているので `'static` で持つ(動的に作るなら `Box::leak` する)

@@ -81,14 +81,19 @@ fn unknown_families_and_types_are_rejected() {
         call(&mut p, nr::SOCKETPAIR, [99, SOCK_STREAM, 0, SCRATCH, 0, 0]),
         err(Errno::EAFNOSUPPORT)
     );
-    // AF_INET に socketpair はない(Linux と同じ)
+    // AF_INET に socketpair はない(Linux と同じ)。net を外したカーネルには AF_INET そのものがない
+    let want = if cfg!(feature = "net") {
+        Errno::EOPNOTSUPP
+    } else {
+        Errno::EAFNOSUPPORT
+    };
     assert_eq!(
         call(
             &mut p,
             nr::SOCKETPAIR,
             [AF_INET, SOCK_STREAM, 0, SCRATCH, 0, 0]
         ),
-        err(Errno::EOPNOTSUPP)
+        err(want)
     );
     assert_eq!(
         call(&mut p, nr::SOCKETPAIR, [AF_UNIX, 20, 0, SCRATCH, 0, 0]),

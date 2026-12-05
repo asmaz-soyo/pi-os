@@ -697,6 +697,7 @@ fn disk_filesystems() -> alloc::vec::Vec<(alloc::string::String, &'static str, A
         let dev = kernel::block::shared(Box::new(dev));
         let name = alloc::format!("/dev/vda{}", i + 1);
         let opened: Result<(&'static str, Arc<dyn FileSystem>), Errno> = match part.kind {
+            #[cfg(feature = "fat32")]
             mbr::KIND_FAT32_LBA => {
                 kernel::fs::fat32::Fat32::new(dev).map(|fs| ("/boot", Arc::new(fs) as _))
             }

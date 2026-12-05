@@ -543,7 +543,7 @@ pub fn dispatch(p: &mut Process, nr: u64, a: [u64; 6]) -> Action {
 mod tests_chmod;
 #[cfg(test)]
 mod tests_cred;
-#[cfg(test)]
+#[cfg(all(test, feature = "net"))]
 mod tests_eth;
 #[cfg(test)]
 mod tests_eventfd;
@@ -553,7 +553,7 @@ mod tests_fifo;
 mod tests_flock;
 #[cfg(test)]
 mod tests_futex;
-#[cfg(test)]
+#[cfg(all(test, feature = "net"))]
 mod tests_inet;
 #[cfg(test)]
 mod tests_link;
@@ -581,7 +581,7 @@ mod tests_times;
 mod tests_tmp;
 #[cfg(test)]
 mod tests_tty;
-#[cfg(test)]
+#[cfg(all(test, feature = "net"))]
 mod tests_udp;
 #[cfg(test)]
 mod tests_umask;
