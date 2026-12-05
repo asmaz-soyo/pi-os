@@ -49,6 +49,18 @@ impl<M: Mmio> IrqController for LocalIntc<M> {
 
     /// タイマの割り込みは、タイマ側を再設定すると下がるので、ここでは何もしない。
     fn end_of_interrupt(&mut self, _irq: u32) {}
+
+    /// コア `cpu` のタイマの割り込みを IRQ にする(制御のレジスタはコアごとに 4 バイトずつ)
+    fn enable_for_cpu(&mut self, irq: u32, cpu: usize) {
+        self.enabled |= 1 << irq;
+        self.regs
+            .write(CORE0_TIMER_INT_CTRL + 4 * cpu, self.enabled & 0xf);
+    }
+
+    fn pending_for_cpu(&mut self, cpu: usize) -> Option<u32> {
+        let source = self.regs.read(CORE0_IRQ_SOURCE + 4 * cpu) & self.enabled;
+        (source != 0).then(|| source.trailing_zeros())
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +89,16 @@ mod tests {
         assert_eq!(intc.pending(), Some(CNTPNSIRQ));
         assert_eq!(intc.pending(), None);
         assert_eq!(intc.pending(), None);
+    }
+
+    #[test]
+    fn each_core_has_its_own_timer_control_and_source_registers() {
+        // コア n の制御は 0x40 + 4n、要因は 0x60 + 4n
+        let mut intc = LocalIntc::new(FakeMmio::new());
+        intc.enable_for_cpu(CNTPNSIRQ, 2);
+        assert_eq!(intc.regs().writes(), [(0x48, 1 << CNTPNSIRQ)]);
+        intc.regs_mut().queue_reads(0x68, &[0b10]);
+        assert_eq!(intc.pending_for_cpu(2), Some(CNTPNSIRQ));
     }
 
     #[test]

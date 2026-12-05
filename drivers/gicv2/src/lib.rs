@@ -75,6 +75,12 @@ impl<M: Mmio> IrqController for GicV2<M> {
         (id != SPURIOUS).then_some(id)
     }
 
+    /// このコアの CPU インターフェースを開く(レジスタはコアごと。そのコアの上で呼ぶ)
+    fn init_cpu(&mut self, _cpu: usize) {
+        self.gicc.write(GICC_PMR, 0xff);
+        self.gicc.write(GICC_CTLR, 1);
+    }
+
     fn end_of_interrupt(&mut self, irq: u32) {
         self.gicc.write(GICC_EOIR, irq);
     }
@@ -95,6 +101,19 @@ mod tests {
         let mut gic = gic();
         gic.init();
         assert_eq!(gic.distributor().writes(), [(GICD_CTLR, 0), (GICD_CTLR, 1)]);
+        assert_eq!(
+            gic.cpu_interface().writes(),
+            [(GICC_PMR, 0xff), (GICC_CTLR, 1)]
+        );
+    }
+
+    #[test]
+    fn init_cpu_opens_only_the_cpu_interface_of_that_core() {
+        // CPU インターフェースのレジスタはコアごとに分かれている(同じ番地でも、
+        // 読み書きしたコアのものになる)。配り手(distributor)は全体で 1 つなので触らない
+        let mut gic = gic();
+        gic.init_cpu(1);
+        assert!(gic.distributor().writes().is_empty());
         assert_eq!(
             gic.cpu_interface().writes(),
             [(GICC_PMR, 0xff), (GICC_CTLR, 1)]

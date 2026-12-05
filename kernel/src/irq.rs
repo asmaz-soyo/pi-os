@@ -1,6 +1,7 @@
 //! 割り込みの振り分け。割り込み番号ごとにハンドラを登録しておき、届いたら呼ぶ。
 
 use crate::Errno;
+use crate::percpu::MAX_CPUS;
 use crate::sync::SpinLock;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -15,8 +16,8 @@ pub type Handler = fn();
 pub struct IrqTable {
     /// 番号ごとのハンドラと名前(`/proc/interrupts` に出す)
     handlers: SpinLock<[Option<(Handler, &'static str)>; MAX_IRQS]>,
-    /// 番号ごとの、届いた回数
-    counts: [AtomicUsize; MAX_IRQS],
+    /// 番号ごと、コアごとの、届いた回数
+    counts: [[AtomicUsize; MAX_CPUS]; MAX_IRQS],
     unhandled: AtomicUsize,
 }
 
@@ -24,7 +25,7 @@ impl IrqTable {
     pub const fn new() -> Self {
         Self {
             handlers: SpinLock::new([None; MAX_IRQS]),
-            counts: [const { AtomicUsize::new(0) }; MAX_IRQS],
+            counts: [const { [const { AtomicUsize::new(0) }; MAX_CPUS] }; MAX_IRQS],
             unhandled: AtomicUsize::new(0),
         }
     }
@@ -38,15 +39,17 @@ impl IrqTable {
         Ok(())
     }
 
-    /// 登録した割り込みの(番号, 名前, 届いた回数)。番号の順
-    pub fn counts(&self) -> Vec<(u32, &'static str, usize)> {
+    /// 登録した割り込みの(番号, 名前, コアごとの届いた回数)。番号の順
+    pub fn counts(&self) -> Vec<(u32, &'static str, [usize; MAX_CPUS])> {
         let handlers = self.handlers.lock_irqsave();
         handlers
             .iter()
             .enumerate()
             .filter_map(|(irq, h)| {
                 let (_, name) = (*h)?;
-                Some((irq as u32, name, self.counts[irq].load(Ordering::Relaxed)))
+                let per_cpu =
+                    core::array::from_fn(|cpu| self.counts[irq][cpu].load(Ordering::Relaxed));
+                Some((irq as u32, name, per_cpu))
             })
             .collect()
     }
@@ -59,12 +62,13 @@ impl IrqTable {
     }
 
     fn dispatch_pending(&self, intc: &mut impl IrqController) {
-        while let Some(irq) = intc.pending() {
+        let cpu = crate::percpu::cpu_id();
+        while let Some(irq) = intc.pending_for_cpu(cpu) {
             // ハンドラを呼ぶ前にロックを離す(ハンドラが登録を変えても固まらない)
             let handler = self.handlers.lock().get(irq as usize).copied().flatten();
             match handler {
                 Some((handler, _)) => {
-                    self.counts[irq as usize].fetch_add(1, Ordering::Relaxed);
+                    self.counts[irq as usize][cpu].fetch_add(1, Ordering::Relaxed);
                     crate::trace::record(crate::trace::Kind::Irq, irq as u64, 0, 0);
                     handler()
                 }
@@ -102,6 +106,8 @@ mod tests {
     struct FakeIntc {
         queue: Vec<u32>,
         eoi: Vec<u32>,
+        /// pending_for_cpu で聞かれたコア
+        asked_for: Vec<usize>,
     }
 
     impl IrqController for FakeIntc {
@@ -115,6 +121,10 @@ mod tests {
         }
         fn end_of_interrupt(&mut self, irq: u32) {
             self.eoi.push(irq);
+        }
+        fn pending_for_cpu(&mut self, cpu: usize) -> Option<u32> {
+            self.asked_for.push(cpu);
+            self.pending()
         }
     }
 
@@ -177,7 +187,28 @@ mod tests {
         };
         table.dispatch(&mut intc);
         // 登録したものだけ、番号の順に(番号, 名前, 回数)
-        assert_eq!(table.counts(), [(3, "timer", 1), (5, "virtio-net", 2)]);
+        assert_eq!(
+            table.counts(),
+            [(3, "timer", [1, 0, 0, 0]), (5, "virtio-net", [2, 0, 0, 0])]
+        );
+    }
+
+    #[test]
+    fn interrupts_are_counted_per_cpu() {
+        // タイマのようにコアごとに来る割り込みは、受けたコアの列に数える。
+        // 保留中の割り込みも、受けたコアの分を聞く
+        fn nothing() {}
+        let table = IrqTable::new();
+        table.register(30, "timer", nothing).unwrap();
+        let mut intc = FakeIntc {
+            queue: std::vec![30],
+            ..Default::default()
+        };
+        crate::percpu::set_test_cpu(2);
+        table.dispatch(&mut intc);
+        crate::percpu::set_test_cpu(0);
+        assert_eq!(table.counts(), [(30, "timer", [0, 0, 1, 0])]);
+        assert_eq!(intc.asked_for, [2, 2], "2 回目で、もうないと分かる");
     }
 
     std::thread_local! {
@@ -213,7 +244,7 @@ mod tests {
         };
         table.dispatch(&mut intc);
         crate::sync::test_irq::set_enabled(true);
-        assert_eq!(table.counts(), [(4, "x", 1)]);
+        assert_eq!(table.counts(), [(4, "x", [1, 0, 0, 0])]);
         table.register(6, "y", nothing).unwrap();
         crate::sync::test_irq::set_enabled(false);
     }

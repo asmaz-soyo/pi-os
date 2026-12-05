@@ -8,4 +8,15 @@ pub trait IrqController {
     fn pending(&mut self) -> Option<u32>;
     /// `irq` の処理が終わったことを伝える。
     fn end_of_interrupt(&mut self, irq: u32);
+    /// コア `cpu` の口を使えるようにする(そのコアの上で呼ぶ)
+    fn init_cpu(&mut self, _cpu: usize) {}
+    /// コアごとにある割り込み(タイマなど)のうち、コア `cpu` の分を受け付ける(そのコアの上で呼ぶ)。
+    /// GIC はレジスタがコアごとに分かれているので、ふつうの `enable` でよい
+    fn enable_for_cpu(&mut self, irq: u32, _cpu: usize) {
+        self.enable(irq)
+    }
+    /// コア `cpu` に保留中の割り込みを 1 つ取り出す(そのコアの上で呼ぶ)
+    fn pending_for_cpu(&mut self, _cpu: usize) -> Option<u32> {
+        self.pending()
+    }
 }

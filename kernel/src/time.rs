@@ -3,17 +3,20 @@
 //! タイマ割り込みを一定間隔(`hz` 回/秒)で起こし、その回数(ティック)を数える。
 //! スケジューラやスリープは、後でこのティックの上に作る。
 
+use crate::percpu::{MAX_CPUS, PerCpu};
 use core::sync::atomic::{AtomicU64, Ordering};
 use hal::timer::Timer;
 
+/// タイマはコアごとのレジスタなので、次のティックと目覚ましもコアごとに持つ。
+/// ティックの数(時刻のもと)はコア 0 だけが数える
 pub struct Clock {
     ticks: AtomicU64,
     interval: AtomicU64,
     hz: AtomicU64,
-    /// 次のティックの時刻(カウンタの値)
-    next_tick: AtomicU64,
-    /// 頼まれている一番早い目覚ましの時刻(カウンタの値)。なければ u64::MAX
-    alarm: AtomicU64,
+    /// コアごとの、次のティックの時刻(カウンタの値)
+    next_tick: PerCpu<AtomicU64>,
+    /// コアごとの、頼まれている一番早い目覚ましの時刻(カウンタの値)。なければ u64::MAX
+    alarm: PerCpu<AtomicU64>,
 }
 
 impl Clock {
@@ -22,17 +25,24 @@ impl Clock {
             ticks: AtomicU64::new(0),
             interval: AtomicU64::new(0),
             hz: AtomicU64::new(0),
-            next_tick: AtomicU64::new(0),
-            alarm: AtomicU64::new(u64::MAX),
+            next_tick: PerCpu::new([const { AtomicU64::new(0) }; MAX_CPUS]),
+            alarm: PerCpu::new([const { AtomicU64::new(u64::MAX) }; MAX_CPUS]),
         }
     }
 
-    /// 1 秒に `hz` 回のタイマ割り込みを始める。
+    /// 1 秒に `hz` 回のタイマ割り込みを始める(コア 0 で)。
     pub fn start(&self, timer: &mut impl Timer, hz: u64) {
         let interval = timer.frequency() / hz;
         self.interval.store(interval, Ordering::Relaxed);
         self.hz.store(hz, Ordering::Relaxed);
+        self.start_this_cpu(timer);
+    }
+
+    /// このコアのタイマでも、同じ間隔のティックを始める(コア 1〜3 が `start` のあとで)
+    pub fn start_this_cpu(&self, timer: &mut impl Timer) {
+        let interval = self.interval.load(Ordering::Relaxed);
         self.next_tick
+            .get()
             .store(timer.now() + interval, Ordering::Relaxed);
         self.arm(timer);
     }
@@ -42,13 +52,16 @@ impl Clock {
     pub fn tick(&self, timer: &mut impl Timer) -> bool {
         let now = timer.now();
         let interval = self.interval.load(Ordering::Relaxed).max(1);
-        let next = self.next_tick.load(Ordering::Relaxed);
+        let next = self.next_tick.get().load(Ordering::Relaxed);
         let is_tick = now >= next;
         if is_tick {
-            self.ticks.fetch_add(1, Ordering::Relaxed);
+            if crate::percpu::cpu_id() == 0 {
+                self.ticks.fetch_add(1, Ordering::Relaxed);
+            }
             // 遅れていたら、今より後の最初のティックに合わせる
             let behind = (now - next) / interval;
             self.next_tick
+                .get()
                 .store(next + (behind + 1) * interval, Ordering::Relaxed);
         }
         self.arm(timer);
@@ -59,20 +72,20 @@ impl Clock {
     /// 眠っているタスクを、次のティックを待たずに起こすため。
     pub fn request_wake_ns(&self, timer: &mut impl Timer, ns: u64) {
         let at = (ns as u128 * timer.frequency() as u128 / 1_000_000_000) as u64;
-        self.alarm.fetch_min(at, Ordering::Relaxed);
+        self.alarm.get().fetch_min(at, Ordering::Relaxed);
         self.arm(timer);
     }
 
     /// 次のティックと目覚ましの早いほうで、タイマを予約する。
     fn arm(&self, timer: &mut impl Timer) {
         let now = timer.now();
-        let mut alarm = self.alarm.load(Ordering::Relaxed);
+        let mut alarm = self.alarm.get().load(Ordering::Relaxed);
         if alarm <= now {
             // もう過ぎた目覚まし(この割り込みがそれ)は消す
-            self.alarm.store(u64::MAX, Ordering::Relaxed);
+            self.alarm.get().store(u64::MAX, Ordering::Relaxed);
             alarm = u64::MAX;
         }
-        let target = self.next_tick.load(Ordering::Relaxed).min(alarm);
+        let target = self.next_tick.get().load(Ordering::Relaxed).min(alarm);
         timer.set_timeout(target.saturating_sub(now).max(1));
     }
 
@@ -184,6 +197,34 @@ mod tests {
         clock.start(&mut timer, 100);
         assert_eq!(timer.timeouts, [625_000]);
         assert_eq!(clock.hz(), 100);
+    }
+
+    #[test]
+    fn each_core_keeps_its_own_tick_and_alarm_but_only_core_0_counts_time() {
+        // タイマはコアごとのレジスタ。コア 1 のティックや目覚ましはコア 1 のタイマに予約し、
+        // 時刻(ティックの数)はコア 0 だけが進める
+        let clock = Clock::new();
+        let mut t0 = FakeTimer::default();
+        let mut t1 = FakeTimer::default();
+        clock.start(&mut t0, 100);
+        crate::percpu::set_test_cpu(1);
+        clock.start_this_cpu(&mut t1);
+        assert_eq!(t1.timeouts, [625_000]);
+        t1.now = 625_000;
+        assert!(clock.tick(&mut t1), "コア 1 のティック");
+        assert_eq!(clock.ticks(), 0, "でも時刻は進めない");
+        t1.now = 700_000;
+        clock.request_wake_ns(&mut t1, 12_000_000); // 750_000
+        assert_eq!(t1.timeouts.last(), Some(&50_000));
+        crate::percpu::set_test_cpu(0);
+        t0.now = 625_000;
+        assert!(clock.tick(&mut t0));
+        assert_eq!(clock.ticks(), 1);
+        assert_eq!(
+            t0.timeouts.last(),
+            Some(&625_000),
+            "コア 1 の目覚ましはコア 0 に関係ない"
+        );
     }
 
     #[test]

@@ -351,6 +351,18 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn every_core_takes_its_own_timer_interrupts() {
+            // タイマはコアごと。どのコアの列にもタイマの割り込みが数えられる
+            kernel::time::wait_ticks(3);
+            let counts = kernel::irq::IRQS.counts();
+            let (_, _, per_cpu) = counts
+                .iter()
+                .find(|(_, name, _)| *name == "timer")
+                .expect("timer is registered");
+            assert!(per_cpu.iter().all(|&n| n > 0), "{per_cpu:?}");
+        }
+
+        #[test_case]
         fn proc_trace_records_the_chosen_kinds_of_events() {
             // システムコールと切り替えを記録して子のプログラムを動かし、止めてから読む
             let script = b"echo syscall sched fault > /proc/pios/trace; ls -l /usr > /dev/null; echo off > /proc/pios/trace

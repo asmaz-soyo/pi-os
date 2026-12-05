@@ -132,10 +132,19 @@ fn mounts() -> String {
 }
 
 /// /proc/interrupts:登録した割り込みの、番号・届いた回数・名前(Linux と同じ並び。CPU は 1 つ)
-fn interrupts(counts: &[(u32, &str, usize)]) -> String {
-    let mut text = String::from("           CPU0\n");
-    for (irq, name, count) in counts {
-        text.push_str(&format!("{irq:>4}: {count:>10}  {name}\n"));
+/// /proc/interrupts:割り込みの番号ごとに、起きているコア(`cpus` 個)ごとの回数
+fn interrupts(counts: &[(u32, &str, [usize; crate::percpu::MAX_CPUS])], cpus: usize) -> String {
+    let mut text = String::from("    ");
+    for cpu in 0..cpus {
+        text.push_str(&format!(" {:>10}", format!("CPU{cpu}")));
+    }
+    text.push('\n');
+    for (irq, name, per_cpu) in counts {
+        text.push_str(&format!("{irq:>4}:"));
+        for count in &per_cpu[..cpus] {
+            text.push_str(&format!(" {count:>10}"));
+        }
+        text.push_str(&format!("  {name}\n"));
     }
     text
 }
@@ -307,7 +316,10 @@ impl FileSystem for Procfs {
             "/uptime" => file(uptime()),
             "/meminfo" => file(meminfo()),
             "/mounts" => file(mounts()),
-            "/interrupts" => file(interrupts(&crate::irq::IRQS.counts())),
+            "/interrupts" => file(interrupts(
+                &crate::irq::IRQS.counts(),
+                (crate::percpu::ONLINE.count() as usize).max(1),
+            )),
             "/version" => file(String::from("Pi-OS version 0.1.0 (aarch64)\n")),
             "/pios/unimplemented" => file(unimplemented()),
             "/pios/syscalls" => Ok(Arc::new(SysFile {
@@ -552,14 +564,20 @@ mod tests {
 
     #[test]
     fn interrupts_lists_counts_in_linux_format() {
-        let text = interrupts(&[(30, "timer", 1234), (48, "virtio-net", 7)]);
-        // 見出しは CPU ごとの列(今は CPU0 だけ)。各行は「番号: 回数 名前」
+        let text = interrupts(
+            &[
+                (30, "timer", [1234, 5, 0, 0]),
+                (48, "virtio-net", [7, 0, 0, 0]),
+            ],
+            2,
+        );
+        // 見出しは起きているコアごとの列。各行は「番号: コアごとの回数 名前」
         assert_eq!(
             text,
-            "           CPU0\n  30:       1234  timer\n  48:          7  virtio-net\n"
+            "           CPU0       CPU1\n  30:       1234          5  timer\n  48:          7          0  virtio-net\n"
         );
         let fs = Procfs::new();
-        assert!(read_all(&fs, "/interrupts").starts_with("           CPU0\n"));
+        assert!(read_all(&fs, "/interrupts").contains("CPU0"));
         assert!(
             fs.readdir("/")
                 .unwrap()

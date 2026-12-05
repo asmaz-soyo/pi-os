@@ -317,6 +317,7 @@ static KERNEL_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 fn start_secondaries<B: Board>() {
     use core::sync::atomic::Ordering;
     use kernel::percpu::{MAX_CPUS, ONLINE};
+    SECONDARY_SETUP.call_once(|| secondary_setup::<B>);
     let entry = arch_aarch64::boot::secondary_entry_phys();
     for cpu in 1..MAX_CPUS {
         let Some((bottom, top)) = alloc_kernel_stack() else {
@@ -349,10 +350,26 @@ extern "C" fn secondary_main(cpu: usize) -> ! {
         arch_aarch64::cpu::set_user_table(user_table);
     }
     kernel::percpu::ONLINE.mark(cpu);
+    (SECONDARY_SETUP.get().expect("set before waking cores"))(cpu);
+    arch_aarch64::cpu::enable_irq();
     loop {
-        // SAFETY: 割り込みは止めたまま。起こされるまで眠る
-        unsafe { core::arch::asm!("wfe") };
+        // 割り込み(このコアのタイマ)が来るまで眠る
+        // SAFETY: 眠るだけ
+        unsafe { core::arch::asm!("wfi") };
     }
+}
+
+/// 起きたコアでの、ボードに合わせた準備(`start_secondaries` が `B` に合わせて入れる)
+static SECONDARY_SETUP: spin::Once<fn(usize)> = spin::Once::new();
+
+/// このコアの割り込みの口を開き、このコアのタイマを始める
+fn secondary_setup<B: Board>(cpu: usize) {
+    {
+        let mut intc = B::intc().lock_irqsave();
+        intc.init_cpu(cpu);
+        intc.enable_for_cpu(B::TIMER_IRQ, cpu);
+    }
+    kernel::time::CLOCK.start_this_cpu(&mut GenericTimer);
 }
 
 /// eth0(virtio-net)の割り込みで起こす、poll のスレッド(0 = まだいない)
@@ -492,7 +509,10 @@ fn timer_tick() {
     // ティックでも目覚ましでも、ユーザーに戻るときに選び直す
     // (ほかに動けるタスク・起きる時刻になったタスクがあれば切り替わる。プリエンプション)
     kernel::time::CLOCK.tick(&mut GenericTimer);
-    kernel::sched::request_resched();
+    // コア 1〜3 はまだタスクを動かさない(ティックを数えるだけ)
+    if kernel::percpu::cpu_id() == 0 {
+        kernel::sched::request_resched();
+    }
 }
 
 fn start_timer<B: Board>() {
