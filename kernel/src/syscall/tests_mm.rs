@@ -745,3 +745,15 @@ fn dispatch_counts_every_syscall() {
     }
     assert!(crate::syscall::stats::STATS.calls(nr::GETPID) >= before + 3);
 }
+
+#[test]
+fn rusage_puts_user_and_system_time_in_timevals() {
+    // struct rusage の先頭は ru_utime と ru_stime(どちらも timeval:秒、マイクロ秒)。残りは 0
+    let b = crate::syscall::rusage_bytes(2_500_000_123, 7_000);
+    assert_eq!(b.len(), 144);
+    assert_eq!(&b[0..8], &2u64.to_le_bytes());
+    assert_eq!(&b[8..16], &500_000u64.to_le_bytes());
+    assert_eq!(&b[16..24], &0u64.to_le_bytes());
+    assert_eq!(&b[24..32], &7u64.to_le_bytes());
+    assert!(b[32..].iter().all(|&x| x == 0));
+}

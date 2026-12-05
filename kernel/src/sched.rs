@@ -6,6 +6,7 @@
 //!
 //! 今は協調的(タスクが自分から譲る)。タイマ割り込みでの切り替え(プリエンプション)は次のステップ。
 
+use crate::cputime::CpuClock;
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -132,6 +133,8 @@ struct Task {
     yielded: bool,
     /// 眠っていないときに `wake` された(次の眠りをすぐ終わらせる。起こしたことを失わない)
     woken: bool,
+    /// CPU 時間(ユーザーとカーネル)
+    cpu: CpuClock,
 }
 
 struct Scheduler {
@@ -165,6 +168,7 @@ pub fn init(p: Platform) {
             wake_at: None,
             yielded: false,
             woken: false,
+            cpu: CpuClock::new(crate::time::now_ns()),
         }),
     );
     *SCHED.lock_irqsave() = Some(Scheduler {
@@ -217,6 +221,8 @@ fn spawn_in(entry: fn(usize), arg: usize, run: bool) -> Option<Tid> {
                 wake_at: None,
                 yielded: false,
                 woken: false,
+                // 選ばれるまで CPU の上にいない
+                cpu: CpuClock::stopped(),
             }),
         );
         // 割り込みの中の wake が列を伸ばす(ヒープから確保する)ことがないよう、
@@ -292,6 +298,15 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
         }
         let cur = s.current;
         let runnable = new_state == State::Running;
+        let now = crate::time::now_ns();
+        // 眠るなら、眠っている間(動けるタスクがなくて待つ間も)を CPU 時間に数えない
+        if !runnable {
+            s.tasks
+                .get_mut(&cur)
+                .expect("current task")
+                .cpu
+                .switch_out(now);
+        }
         // 待ちのループにいる間は優先度を手放す。そうしないと、高い優先度のタスクが
         // 待つたびに選ばれ続け、待っている相手(低い優先度)がほとんど動けない
         s.tasks.get_mut(&cur).expect("current task").yielded = pick == Pick::Anyone;
@@ -323,7 +338,9 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
             None if runnable => break None,
             // 眠っていた自分がもう起きる時刻になった
             Some(next) if next == cur => {
-                s.tasks.get_mut(&cur).expect("current task").state = State::Running;
+                let cur_task = s.tasks.get_mut(&cur).expect("current task");
+                cur_task.state = State::Running;
+                cur_task.cpu.switch_in(now);
                 break None;
             }
             Some(next) => {
@@ -331,11 +348,12 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
                 if runnable {
                     cur_task.state = State::Ready;
                 }
+                cur_task.cpu.switch_out(now);
                 let from: *mut SavedContext = &mut cur_task.ctx;
                 let next_task = s.tasks.get_mut(&next).expect("queued task");
                 next_task.state = State::Running;
                 next_task.yielded = false;
-                next_task.yielded = false;
+                next_task.cpu.switch_in(now);
                 let to: *const SavedContext = &next_task.ctx;
                 s.current = next;
                 break Some((from, to, next));
@@ -357,6 +375,37 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
         unsafe { (p.switch)(from, to) };
     }
     crate::sync::irq_restore(flags);
+}
+
+/// 今のタスクが EL0 からカーネルに入った(例外の入口で呼ぶ)
+pub fn account_enter_kernel() {
+    with_current_cpu(CpuClock::enter_kernel);
+}
+
+/// 今のタスクが EL0 に戻る(戻る前の 1 か所で、最後に呼ぶ)
+pub fn account_return_to_user() {
+    with_current_cpu(CpuClock::return_to_user);
+}
+
+fn with_current_cpu(f: fn(&mut CpuClock, u64)) {
+    let now = crate::time::now_ns();
+    let mut guard = SCHED.lock_irqsave();
+    if let Some(s) = guard.as_mut() {
+        let cur = s.current;
+        if let Some(t) = s.tasks.get_mut(&cur) {
+            f(&mut t.cpu, now);
+        }
+    }
+}
+
+/// タスク `tid` の (ユーザー, カーネル) の CPU 時間(ナノ秒)。いなければ 0
+pub fn cpu_time(tid: Tid) -> (u64, u64) {
+    let now = crate::time::now_ns();
+    SCHED
+        .lock_irqsave()
+        .as_ref()
+        .and_then(|s| s.tasks.get(&tid))
+        .map_or((0, 0), |t| t.cpu.times(now))
 }
 
 /// 時刻 `deadline`(起動からのナノ秒)まで、今のタスクを眠らせる。

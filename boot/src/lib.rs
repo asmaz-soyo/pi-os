@@ -377,6 +377,7 @@ struct Exceptions<B>(PhantomData<fn() -> B>);
 impl<B: Board> Handler for Exceptions<B> {
     fn synchronous(&self, frame: &mut TrapFrame) {
         if exception::from_user(frame) {
+            kernel::sched::account_enter_kernel();
             user::user_synchronous(frame)
         } else {
             exception::unhandled(exception::KIND_SYNC_CURRENT_EL, frame)
@@ -386,9 +387,14 @@ impl<B: Board> Handler for Exceptions<B> {
     fn before_return_to_user(&self, frame: &mut TrapFrame) {
         user::before_return_to_user(frame);
         kernel::process::before_return_to_user();
+        // CPU 時間:ここから先はユーザー空間の時間(最後に数える)
+        kernel::sched::account_return_to_user();
     }
 
-    fn irq(&self, _frame: &mut TrapFrame) {
+    fn irq(&self, frame: &mut TrapFrame) {
+        if exception::from_user(frame) {
+            kernel::sched::account_enter_kernel();
+        }
         kernel::irq::IRQS.dispatch(&mut *B::intc().lock());
     }
 

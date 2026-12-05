@@ -209,6 +209,16 @@ impl PartialEq for Action {
     }
 }
 
+/// `struct rusage`(144 バイト):先頭の ru_utime と ru_stime(timeval:秒とマイクロ秒)だけを入れる
+pub fn rusage_bytes(user_ns: u64, sys_ns: u64) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    for (i, ns) in [user_ns, sys_ns].into_iter().enumerate() {
+        b[i * 16..i * 16 + 8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        b[i * 16 + 8..i * 16 + 16].copy_from_slice(&(ns % 1_000_000_000 / 1_000).to_le_bytes());
+    }
+    b
+}
+
 /// 番号ごとの「未実装で呼ばれた回数」
 const TRACKED: usize = 512;
 static UNIMPLEMENTED: [AtomicU32; TRACKED] = [const { AtomicU32::new(0) }; TRACKED];

@@ -9,6 +9,7 @@ use hal::addr::VirtAddr;
 const CLOCK_REALTIME: u64 = 0;
 const CLOCK_MONOTONIC: u64 = 1;
 const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
 const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_REALTIME_COARSE: u64 = 5;
 const CLOCK_MONOTONIC_COARSE: u64 = 6;
@@ -19,11 +20,15 @@ pub fn clock_gettime(p: &mut Process, clock: u64, ts: u64) -> Result<u64, Errno>
     let now = crate::time::now_ns();
     let ns = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::time::BOOT_EPOCH * 1_000_000_000 + now,
-        CLOCK_MONOTONIC
-        | CLOCK_MONOTONIC_RAW
-        | CLOCK_MONOTONIC_COARSE
-        | CLOCK_BOOTTIME
-        | CLOCK_PROCESS_CPUTIME_ID => now,
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => now,
+        CLOCK_PROCESS_CPUTIME_ID => {
+            let (u, s) = process_cpu_time(p);
+            u + s
+        }
+        CLOCK_THREAD_CPUTIME_ID => {
+            let (u, s) = crate::sched::cpu_time(crate::sched::current());
+            u + s
+        }
         _ => return Err(Errno::EINVAL),
     };
     let mut b = [0u8; 16];
@@ -42,7 +47,8 @@ pub fn clock_getres(p: &mut Process, clock: u64, res: u64) -> Result<u64, Errno>
         | CLOCK_MONOTONIC_RAW
         | CLOCK_MONOTONIC_COARSE
         | CLOCK_BOOTTIME
-        | CLOCK_PROCESS_CPUTIME_ID => {}
+        | CLOCK_PROCESS_CPUTIME_ID
+        | CLOCK_THREAD_CPUTIME_ID => {}
         _ => return Err(Errno::EINVAL),
     }
     if res != 0 {
@@ -172,7 +178,7 @@ pub fn getgroups(p: &mut Process, size: u64, list: u64) -> Result<u64, Errno> {
     Ok(n)
 }
 
-/// getrusage(who, usage):`struct rusage`(144 バイト)。CPU の時間や数はまだ数えていないので、全部 0
+/// getrusage(who, usage):`struct rusage`(144 バイト)。ユーザーとシステムの CPU 時間を入れる(ほかの数は 0)
 pub fn getrusage(p: &mut Process, who: u64, usage: u64) -> Result<u64, Errno> {
     const RUSAGE_SELF: i64 = 0;
     const RUSAGE_CHILDREN: i64 = -1;
@@ -180,8 +186,27 @@ pub fn getrusage(p: &mut Process, who: u64, usage: u64) -> Result<u64, Errno> {
     if ![RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD].contains(&(who as i32 as i64)) {
         return Err(Errno::EINVAL);
     }
-    p.mem.copy_to_user(VirtAddr(usage), &[0u8; 144])?;
+    let (user, sys) = match who as i32 as i64 {
+        RUSAGE_SELF => process_cpu_time(p),
+        RUSAGE_THREAD => crate::sched::cpu_time(crate::sched::current()),
+        // 子の分はまだ数えていない
+        _ => (0, 0),
+    };
+    p.mem
+        .copy_to_user(VirtAddr(usage), &super::rusage_bytes(user, sys))?;
     Ok(0)
+}
+
+/// プロセス(スレッドのグループ)の CPU 時間:今いるスレッドの和
+fn process_cpu_time(p: &Process) -> (u64, u64) {
+    let mut threads = crate::process::PROCESSES.threads_of(p.tgid);
+    if threads.is_empty() {
+        threads.push(crate::sched::current());
+    }
+    threads
+        .iter()
+        .map(|&t| crate::sched::cpu_time(t))
+        .fold((0, 0), |(u, s), (a, b)| (u + a, s + b))
 }
 
 /// prctl(option, arg2, ...):今は PR_SET_NAME(プロセスの名前を変える。/proc の Name に出る)だけ。
