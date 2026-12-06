@@ -56,6 +56,10 @@ impl RunQueue {
         self.queue.len()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = Tid> + '_ {
+        self.queue.iter().copied()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
@@ -68,11 +72,17 @@ impl RunQueue {
         current: Tid,
         current_runnable: bool,
         prio: impl Fn(Tid) -> u8,
+        allowed: impl Fn(Tid) -> bool,
     ) -> Option<Tid> {
-        let best = self.queue.iter().copied().max_by(|a, b| {
-            // max_by は同じなら後ろを選ぶので、比べ方を逆にして先頭を選ばせる
-            prio(*a).cmp(&prio(*b)).then(core::cmp::Ordering::Greater)
-        })?;
+        let best = self
+            .queue
+            .iter()
+            .copied()
+            .filter(|&t| allowed(t))
+            .max_by(|a, b| {
+                // max_by は同じなら後ろを選ぶので、比べ方を逆にして先頭を選ばせる
+                prio(*a).cmp(&prio(*b)).then(core::cmp::Ordering::Greater)
+            })?;
         if current_runnable && prio(current) > prio(best) {
             return None;
         }
@@ -85,8 +95,15 @@ impl RunQueue {
 
     /// 次に動かすタスクを選ぶ。今のタスク `current` がまだ動けるなら列の最後に回す。
     /// ほかに動けるタスクがなければ `None`(今のタスクが動き続ける、またはするべきことがない)。
-    pub fn next(&mut self, current: Tid, current_runnable: bool) -> Option<Tid> {
-        let next = self.pop()?;
+    pub fn next(
+        &mut self,
+        current: Tid,
+        current_runnable: bool,
+        allowed: impl Fn(Tid) -> bool,
+    ) -> Option<Tid> {
+        // 先頭から見て、このコアで動いてよい最初のタスク(CPU の指定 = sched_setaffinity)
+        let pos = self.queue.iter().position(|&t| allowed(t))?;
+        let next = self.queue.remove(pos).expect("found above");
         if current_runnable {
             self.push(current);
         }
@@ -150,7 +167,7 @@ pub fn cpu_to_wake(running: &[(usize, Option<u8>)], me: usize, prio: u8) -> Opti
 }
 
 /// 優先度 `prio` のタスクを列に入れたときに起こすコア。スケジューラのロックの中で呼ぶ
-fn wake_target(s: &Scheduler, prio: u8) -> Option<usize> {
+fn wake_target(s: &Scheduler, prio: u8, affinity: u64) -> Option<usize> {
     let priority_on = |cpu: usize| {
         let cur = s.current[cpu];
         if Some(cur) == s.idle[cpu] {
@@ -162,7 +179,10 @@ fn wake_target(s: &Scheduler, prio: u8) -> Option<usize> {
     // 割り込みのハンドラからも呼ばれるので、ヒープを使わない
     let mut running = [(0, None); MAX_CPUS];
     let mut n = 0;
-    for cpu in (0..MAX_CPUS).filter(|&cpu| crate::percpu::ONLINE.is_online(cpu)) {
+    // 動いてよいコアの中から選ぶ
+    for cpu in (0..MAX_CPUS)
+        .filter(|&cpu| crate::percpu::ONLINE.is_online(cpu) && affinity & (1 << cpu) != 0)
+    {
         running[n] = (cpu, priority_on(cpu));
         n += 1;
     }
@@ -194,6 +214,8 @@ struct Task {
     cpu: CpuClock,
     /// まだ一度も動いていないタスクの入口と引数(`task_start` が呼ぶ)
     start: Option<(fn(usize), usize)>,
+    /// 動いてよいコア(ビット。sched_setaffinity。作ったタスクの分を受け継ぐ)
+    affinity: u64,
 }
 
 struct Scheduler {
@@ -207,6 +229,9 @@ struct Scheduler {
     /// 終わったが、まだスタックを返していないタスク
     dead: Vec<Tid>,
 }
+
+/// すべてのコア(sched_setaffinity をしていないタスク)
+pub const ALL_CPUS: u64 = u64::MAX;
 
 /// アイドルタスクの番号(プロセスの番号と重ならないよう、一番上の方を使う)
 pub const fn idle_tid(cpu: usize) -> Tid {
@@ -242,6 +267,7 @@ pub fn init(p: Platform) {
             woken: false,
             cpu: CpuClock::new(crate::time::now_ns()),
             start: None,
+            affinity: ALL_CPUS,
         }),
     );
     *SCHED.lock_irqsave() = Some(Scheduler {
@@ -280,6 +306,7 @@ pub fn run_idle_on_this_cpu() -> ! {
                 woken: false,
                 cpu: CpuClock::new(crate::time::now_ns()),
                 start: None,
+                affinity: 1 << cpu,
             }),
         );
         s.current[cpu] = idle;
@@ -358,6 +385,7 @@ fn new_task(entry: fn(usize), arg: usize, tid: Tid, run: bool) -> Option<Box<Tas
         // 選ばれるまで CPU の上にいない
         cpu: CpuClock::stopped(),
         start: Some((entry, arg)),
+        affinity: ALL_CPUS,
     }))
 }
 
@@ -399,6 +427,16 @@ fn spawn_in(entry: fn(usize), arg: usize, run: bool) -> Option<Tid> {
     {
         let mut guard = SCHED.lock_irqsave();
         let s = guard.as_mut()?;
+        let mut task = task;
+        // 作ったタスクの、動いてよいコアを受け継ぐ(Linux の fork と同じ)
+        task.affinity = s.tasks.get(&s.current[cpu_id()]).map_or(ALL_CPUS, |t| {
+            if is_idle(s.current[cpu_id()]) {
+                ALL_CPUS
+            } else {
+                t.affinity
+            }
+        });
+        let affinity = task.affinity;
         s.tasks.insert(tid, task);
         // 割り込みの中の wake が列を伸ばす(ヒープから確保する)ことがないよう、
         // タスクを作るとき(割り込みの外)に、全部のタスクが並べるだけの場所を取っておく
@@ -406,7 +444,7 @@ fn spawn_in(entry: fn(usize), arg: usize, run: bool) -> Option<Tid> {
         if run {
             s.rq.push(tid);
             publish_queue_len(s);
-            target = wake_target(s, 0);
+            target = wake_target(s, 0, affinity);
         }
     }
     if let Some(cpu) = target {
@@ -512,19 +550,30 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
         }
         wake_expired(s);
         let tasks = &s.tasks;
+        let allowed = |t: Tid| tasks.get(&t).is_some_and(|t| t.affinity & (1 << cpu) != 0);
         // アイドルタスクは列に戻さない(動けるタスクがないときだけ動く)
         let requeue = runnable && !cur_is_idle;
+        // 今のタスクがこのコアで動いてはいけなくなった(sched_setaffinity):列に戻してほかのコアに任せる
+        let migrate = requeue && !allowed(cur);
         let picked = match pick {
-            Pick::ByPriority => s.rq.next_by(cur, requeue, |t| {
-                tasks
-                    .get(&t)
-                    .map_or(0, |t| if t.yielded { 0 } else { t.priority })
-            }),
-            Pick::Anyone => s.rq.next(cur, requeue),
+            Pick::ByPriority => s.rq.next_by(
+                cur,
+                requeue && !migrate,
+                |t| {
+                    tasks
+                        .get(&t)
+                        .map_or(0, |t| if t.yielded { 0 } else { t.priority })
+                },
+                allowed,
+            ),
+            Pick::Anyone => s.rq.next(cur, requeue && !migrate, allowed),
         };
-        // 動けるタスクがなく、今のタスクも眠るなら、このコアのアイドルタスクへ
+        if migrate {
+            s.rq.push(cur);
+        }
+        // 動けるタスクがなく、今のタスクも眠る(か移る)なら、このコアのアイドルタスクへ
         let next = match picked {
-            None if !runnable => idle,
+            None if !runnable || migrate => idle,
             other => other,
         };
         publish_queue_len(s);
@@ -556,7 +605,11 @@ fn schedule(new_state: State, wake_at: Option<u64>, pick: Pick) {
                 let more = if s.rq.is_empty() {
                     None
                 } else {
-                    wake_target(s, 0)
+                    let any =
+                        s.rq.iter()
+                            .filter_map(|t| s.tasks.get(&t))
+                            .fold(0, |m, t| m | t.affinity);
+                    wake_target(s, 0, any)
                 };
                 // ロックは持ったまま切り替える(切り替えた先が finish_switch で外す)
                 core::mem::forget(guard);
@@ -650,7 +703,7 @@ pub fn wake(tid: Tid) {
             Some(task) if task.state == State::Blocked => {
                 task.state = State::Ready;
                 task.wake_at = None;
-                Some(task.priority)
+                Some((task.priority, task.affinity))
             }
             Some(task) if task.state != State::Dead => {
                 task.woken = true;
@@ -658,16 +711,43 @@ pub fn wake(tid: Tid) {
             }
             _ => None,
         };
-        if let Some(prio) = queued {
+        if let Some((prio, affinity)) = queued {
             s.rq.push(tid);
             publish_queue_len(s);
-            target = wake_target(s, prio);
+            target = wake_target(s, prio, affinity);
         }
     }
     if let Some(cpu) = target {
         (platform().resched_cpu)(cpu);
     }
     request_resched();
+}
+
+/// タスクが動いてよいコアを変える(ビット)。タスクがなければ false。
+/// 今のコアが外れたタスクは、次に切り替えるときにほかのコアへ移る(自分なら `yield_now` で移る)
+pub fn set_affinity(tid: Tid, mask: u64) -> bool {
+    let (found, target) = match SCHED.lock_irqsave().as_mut() {
+        Some(s) => match s.tasks.get_mut(&tid) {
+            Some(t) => {
+                t.affinity = mask;
+                let queued = t.state == State::Ready;
+                (
+                    true,
+                    if queued {
+                        wake_target(s, 0, mask)
+                    } else {
+                        None
+                    },
+                )
+            }
+            None => (false, None),
+        },
+        None => (false, None),
+    };
+    if let Some(cpu) = target {
+        (platform().resched_cpu)(cpu);
+    }
+    found
 }
 
 /// タスクの優先度を変える(0 = 通常、1〜99 = リアルタイム)。タスクがなければ false。
@@ -798,6 +878,19 @@ mod tests {
     }
 
     #[test]
+    fn run_queue_skips_tasks_not_allowed_on_this_cpu() {
+        let mut rq = RunQueue::new();
+        rq.push(1);
+        rq.push(2);
+        rq.push(3);
+        // 1 はほかのコアに決められている:2 を選び、1 は列の先頭に残る
+        assert_eq!(rq.next(9, false, |t| t != 1), Some(2));
+        assert_eq!(rq.next_by(9, false, |t| t as u8, |t| t != 3), Some(1));
+        assert_eq!(rq.next(9, false, |t| t != 3), None);
+        assert_eq!(rq.pop(), Some(3));
+    }
+
+    #[test]
     fn run_queue_is_round_robin() {
         let mut rq = RunQueue::new();
         rq.push(1);
@@ -834,15 +927,15 @@ mod tests {
         let mut rq = RunQueue::new();
         rq.push(2);
         // 今のタスク(1)がまだ動けるなら、列の最後に回して次を選ぶ
-        assert_eq!(rq.next(1, true), Some(2));
+        assert_eq!(rq.next(1, true, |_| true), Some(2));
         assert_eq!(rq.pop(), Some(1));
     }
 
     #[test]
     fn next_keeps_the_current_task_when_nothing_else_is_ready() {
         let mut rq = RunQueue::new();
-        assert_eq!(rq.next(1, true), None, "keep running");
-        assert_eq!(rq.next(1, false), None, "nothing to run");
+        assert_eq!(rq.next(1, true, |_| true), None, "keep running");
+        assert_eq!(rq.next(1, false, |_| true), None, "nothing to run");
     }
 
     fn prio(p: &[(Tid, u8)]) -> impl Fn(Tid) -> u8 + '_ {
@@ -856,9 +949,9 @@ mod tests {
         rq.push(3);
         rq.push(4);
         let p = [(3, 50)];
-        assert_eq!(rq.next_by(1, true, prio(&p)), Some(3));
+        assert_eq!(rq.next_by(1, true, prio(&p), |_| true), Some(3));
         // 同じ優先度どうしは並んだ順(1 は列の最後に回った)
-        assert_eq!(rq.next_by(3, false, prio(&p)), Some(2));
+        assert_eq!(rq.next_by(3, false, prio(&p), |_| true), Some(2));
     }
 
     #[test]
@@ -866,9 +959,13 @@ mod tests {
         let mut rq = RunQueue::new();
         rq.push(2);
         let p = [(1, 10)];
-        assert_eq!(rq.next_by(1, true, prio(&p)), None, "1 outranks 2");
+        assert_eq!(
+            rq.next_by(1, true, prio(&p), |_| true),
+            None,
+            "1 outranks 2"
+        );
         assert_eq!(rq.len(), 1);
         // 動けなくなったら、低くても次を選ぶ
-        assert_eq!(rq.next_by(1, false, prio(&p)), Some(2));
+        assert_eq!(rq.next_by(1, false, prio(&p), |_| true), Some(2));
     }
 }

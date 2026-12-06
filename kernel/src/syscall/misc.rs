@@ -107,13 +107,56 @@ pub fn clock_getres(p: &mut Process, clock: u64, res: u64) -> Result<u64, Errno>
     Ok(0)
 }
 
-/// sched_getaffinity(pid, size, mask):CPU 0 だけ。
-pub fn sched_getaffinity(p: &mut Process, size: u64, mask: u64) -> Result<u64, Errno> {
+/// 起きているコア(ビット)。ホストのテストのようにまだ数えていなければ、コア 0 だけ
+fn online_cpus() -> u64 {
+    (crate::percpu::ONLINE.mask() as u64).max(1)
+}
+
+/// sched_getaffinity(pid, size, mask):動いてよいコアのうち、起きているもの。
+/// 書いたバイト数(cpu_set_t のうち使う 8 バイト)を返す
+pub fn sched_getaffinity(p: &mut Process, pid: u64, size: u64, mask: u64) -> Result<u64, Errno> {
+    sched_target(p, pid)?;
     if size < 8 {
         return Err(Errno::EINVAL);
     }
-    p.mem.copy_to_user(VirtAddr(mask), &1u64.to_le_bytes())?;
+    let set = p.cpu_affinity & online_cpus();
+    p.mem.copy_to_user(VirtAddr(mask), &set.to_le_bytes())?;
     Ok(8)
+}
+
+/// getcpu(cpu, node, cache):今動いているコアの番号(NUMA のノードはいつも 0)。
+/// 戻った時にはもうほかのコアにいるかもしれない(Linux と同じく、目安)
+pub fn getcpu(p: &mut Process, cpu: u64, node: u64) -> Result<u64, Errno> {
+    if cpu != 0 {
+        p.mem.copy_to_user(
+            VirtAddr(cpu),
+            &(crate::percpu::cpu_id() as u32).to_le_bytes(),
+        )?;
+    }
+    if node != 0 {
+        p.mem.copy_to_user(VirtAddr(node), &0u32.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+/// sched_setaffinity(pid, size, mask):動いてよいコアを決める。起きているコアが 1 つも
+/// 入っていなければ EINVAL。今のコアが外れたら、すぐほかのコアへ移る
+pub fn sched_setaffinity(p: &mut Process, pid: u64, size: u64, mask: u64) -> Result<u64, Errno> {
+    sched_target(p, pid)?;
+    let mut b = [0u8; 8];
+    let n = (size as usize).min(8);
+    p.mem.copy_from_user(VirtAddr(mask), &mut b[..n])?;
+    let set = u64::from_le_bytes(b) & online_cpus();
+    if set == 0 {
+        return Err(Errno::EINVAL);
+    }
+    p.cpu_affinity = set;
+    if crate::sched::set_affinity(crate::sched::current(), set)
+        && set & (1 << crate::percpu::cpu_id()) == 0
+    {
+        crate::sched::yield_now();
+    }
+    Ok(0)
 }
 
 const SCHED_OTHER: u64 = 0;

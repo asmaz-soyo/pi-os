@@ -73,6 +73,7 @@
 | 119 | `sched_setscheduler` | 3 |
 | 120 | `sched_getscheduler` | 1 |
 | 121 | `sched_getparam` | 2 |
+| 122 | `sched_setaffinity` | 3 |
 | 123 | `sched_getaffinity` | 3 |
 | 124 | `sched_yield` | 0 |
 | 129 | `kill` | 2 |
@@ -107,6 +108,7 @@
 | 165 | `getrusage` | 2 |
 | 166 | `umask` | 1 |
 | 167 | `prctl` | 5 |
+| 168 | `getcpu` | 3 |
 | 170 | `settimeofday` | 2 |
 | 172 | `getpid` | 0 |
 | 173 | `getppid` | 0 |
@@ -152,4 +154,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 146 個
+合計 148 個

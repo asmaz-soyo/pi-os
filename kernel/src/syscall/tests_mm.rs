@@ -252,13 +252,55 @@ fn signal_setup_is_accepted_but_does_nothing_yet() {
 }
 
 #[test]
-fn sched_getaffinity_reports_one_cpu() {
+fn sched_getaffinity_reports_the_online_cpus() {
+    // ホストのテストではコアが起きていない:コア 0 だけと数える
     let (mut p, _) = process();
     assert_eq!(
         call(&mut p, nr::SCHED_GETAFFINITY, [0, 128, SCRATCH, 0, 0, 0]),
         8
     );
     assert_eq!(get(&mut p, SCRATCH, 8), [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        call(&mut p, nr::SCHED_GETAFFINITY, [0, 4, SCRATCH, 0, 0, 0]),
+        err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn getcpu_names_the_current_cpu() {
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, &[0xff; 8]);
+    assert_eq!(
+        call(&mut p, nr::GETCPU, [SCRATCH, SCRATCH + 4, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(get(&mut p, SCRATCH, 8), [0; 8], "cpu 0, node 0");
+    assert_eq!(call(&mut p, nr::GETCPU, [0, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn sched_setaffinity_needs_an_online_cpu() {
+    let (mut p, _) = process();
+    put(&mut p, SCRATCH, &0b10u64.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::SCHED_SETAFFINITY, [0, 8, SCRATCH, 0, 0, 0]),
+        err(Errno::EINVAL),
+        "only CPU 1, which is not online"
+    );
+    put(&mut p, SCRATCH, &0b11u64.to_le_bytes());
+    assert_eq!(
+        call(&mut p, nr::SCHED_SETAFFINITY, [0, 8, SCRATCH, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, nr::SCHED_GETAFFINITY, [0, 8, SCRATCH + 8, 0, 0, 0]),
+        8
+    );
+    assert_eq!(get(&mut p, SCRATCH + 8, 8), [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        call(&mut p, nr::SCHED_SETAFFINITY, [12345, 8, SCRATCH, 0, 0, 0]),
+        err(Errno::ESRCH)
+    );
 }
 
 #[test]

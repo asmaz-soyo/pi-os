@@ -93,6 +93,8 @@ pub struct Process {
     pub restart: Option<(u64, u64)>,
     /// リアルタイム優先度(0 = 通常 SCHED_OTHER、1〜99 = SCHED_FIFO)
     pub rt_priority: u8,
+    /// 動いてよいコア(ビット。sched_setaffinity。fork とスレッドは受け継ぐ)
+    pub cpu_affinity: u64,
     /// 資源の上限(スレッドで共有する。fork は写す)
     pub rlimits: Arc<SpinLock<crate::rlimit::Limits>>,
     /// vfork の子なら、親が待っている印。execve でメモリが替わるか、終わって捨てられると親を起こす
@@ -205,6 +207,7 @@ impl Process {
             saved_mask: None,
             restart: None,
             rt_priority: 0,
+            cpu_affinity: crate::sched::ALL_CPUS,
             rlimits: Arc::new(SpinLock::new(crate::rlimit::Limits::default())),
             vfork_release: None,
         }
@@ -240,6 +243,7 @@ impl Process {
             restart: None,
             cred: self.cred.clone(),
             rt_priority: self.rt_priority,
+            cpu_affinity: self.cpu_affinity,
             rlimits: self.rlimits.clone(),
             vfork_release: None,
         }
@@ -287,6 +291,7 @@ impl Process {
             restart: None,
             cred: self.cred.clone(),
             rt_priority: self.rt_priority,
+            cpu_affinity: self.cpu_affinity,
             rlimits: Arc::new(SpinLock::new(self.rlimits.lock().clone())),
             vfork_release: None,
         }

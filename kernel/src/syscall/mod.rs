@@ -92,6 +92,7 @@ pub mod nr {
     pub const SIGALTSTACK: u64 = 132;
     pub const SCHED_SETSCHEDULER: u64 = 119;
     pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_SETAFFINITY: u64 = 122;
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
     pub const KILL: u64 = 129;
@@ -125,6 +126,7 @@ pub mod nr {
     pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
     pub const PRCTL: u64 = 167;
+    pub const GETCPU: u64 = 168;
     pub const SETTIMEOFDAY: u64 = 170;
     pub const GETPID: u64 = 172;
     pub const SYSINFO: u64 = 179;
@@ -374,8 +376,10 @@ table! {
     nr::SCHED_GETSCHEDULER, "sched_getscheduler", 1
         => |p, a| result(misc::sched_getscheduler(p, a[0]));
     nr::SCHED_GETPARAM, "sched_getparam", 2 => |p, a| result(misc::sched_getparam(p, a[0], a[1]));
+    nr::SCHED_SETAFFINITY, "sched_setaffinity", 3
+        => |p, a| result(misc::sched_setaffinity(p, a[0], a[1], a[2]));
     nr::SCHED_GETAFFINITY, "sched_getaffinity", 3
-        => |p, a| result(misc::sched_getaffinity(p, a[1], a[2]));
+        => |p, a| result(misc::sched_getaffinity(p, a[0], a[1], a[2]));
     nr::SCHED_YIELD, "sched_yield", 0 => |p, a| {
         crate::sched::relax();
         Action::Return(0)
@@ -418,6 +422,7 @@ table! {
         Action::Return(old as u64)
     };
     nr::PRCTL, "prctl", 5 => |p, a| result(misc::prctl(p, a[0], a[1]));
+    nr::GETCPU, "getcpu", 3 => |p, a| result(misc::getcpu(p, a[0], a[1]));
     nr::SETTIMEOFDAY, "settimeofday", 2 => |p, a| result(misc::settimeofday(p, a[0], a[1]));
     nr::GETPID, "getpid", 0 => |p, a| Action::Return(p.tgid as u64); // スレッドのグループの番号
     // 資格情報(ADR-0005)

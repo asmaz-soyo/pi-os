@@ -324,6 +324,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn sched_setaffinity_moves_the_process_to_each_cpu() {
+            assert_eq!(boot::run_program("/bin/affinity", &[b"affinity"]), Ok(0));
+        }
+
+        #[test_case]
         fn dev_hwrng_gives_different_bytes_each_time() {
             // ハードウェアの乱数源(virtio-rng か BCM2835 の RNG)の生のバイト
             let script = b"test -c /dev/hwrng || exit 3

@@ -112,6 +112,11 @@ impl Online {
     pub fn count(&self) -> u32 {
         self.0.load(Ordering::SeqCst).count_ones()
     }
+
+    /// 起きているコアのビット
+    pub fn mask(&self) -> u32 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for Online {
