@@ -10,6 +10,7 @@ pub mod flock;
 pub mod initramfs;
 pub mod inotify;
 pub mod jbd;
+pub mod page_cache;
 pub mod pages;
 pub mod pidfd;
 pub mod pipe;

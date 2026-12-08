@@ -21,7 +21,16 @@ pub fn init_frames(allocator: FrameAllocator<'static>) {
 
 /// フレームを1枚取る。
 pub fn alloc_frame() -> Result<PhysAddr, Errno> {
-    FRAMES.lock().as_mut().ok_or(Errno::ENOMEM)?.alloc()
+    let r = FRAMES.lock().as_mut().ok_or(Errno::ENOMEM)?.alloc();
+    if r.is_ok() {
+        return r;
+    }
+    // 空きがない:ページキャッシュから使っていないページを返してもらって、もう一度
+    // (FRAMES のロックは放してから。捨てるときに release_frame が取る)
+    match crate::fs::page_cache::global() {
+        Some(c) if c.evict(32) > 0 => FRAMES.lock().as_mut().ok_or(Errno::ENOMEM)?.alloc(),
+        _ => r,
+    }
 }
 
 /// 連続したフレームを `count` 枚取る。

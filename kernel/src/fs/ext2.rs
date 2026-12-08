@@ -11,6 +11,7 @@
 
 use crate::Errno;
 use crate::block::SharedDisk;
+use crate::fs::page_cache::PageCache;
 use crate::fs::vfs::{DirEntry, File, FileKind, FileSystem, Stat};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -47,6 +48,25 @@ struct Inner {
     running: crate::sync::SpinLock<alloc::collections::BTreeMap<u64, Vec<u8>>>,
     /// ジャーナルの今の様子(ジャーナルがあるときだけ)
     journal_state: crate::sync::SpinLock<Option<JournalState>>,
+    /// 普通のファイルの中身を残すページキャッシュ(なければ毎回ディスクから読む)
+    cache: Option<&'static PageCache>,
+    /// ページキャッシュの中での、このファイルシステムの番号
+    fs_id: u64,
+}
+
+impl Inner {
+    /// inode `ino` のページキャッシュでの名前
+    fn file_key(&self, ino: u32) -> crate::fs::page_cache::FileKey {
+        (self.fs_id, ino as u64)
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(c) = self.cache {
+            c.forget_fs(self.fs_id);
+        }
+    }
 }
 
 /// まとめ中のトランザクションが、これだけのブロックになったらコミットする
@@ -498,6 +518,10 @@ impl Inner {
     }
 
     fn free_inode(&self, ino: u32, dir: bool) -> Result<(), Errno> {
+        // 同じ番号の inode を使い回したときに、古い中身が見えないように
+        if let Some(c) = self.cache {
+            c.truncate(self.file_key(ino), 0);
+        }
         let g = ((ino - 1) / self.inodes_per_group) as usize;
         self.clear_bit(
             self.gd_u32(g, 4)?,
@@ -674,6 +698,9 @@ impl Inner {
     }
 
     fn truncate(&self, ino: u32, len: u64) -> Result<(), Errno> {
+        if let Some(c) = self.cache {
+            c.truncate(self.file_key(ino), len);
+        }
         let mut inode = self.inode(ino)?;
         if len < inode.size {
             self.free_from(&mut inode, len.div_ceil(self.block_size))?;
@@ -1174,10 +1201,21 @@ impl File for Ext2File {
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         let inode = self.fs.inode(self.ino)?;
-        if kind_of(inode.mode) == FileKind::Directory {
-            return Err(Errno::EISDIR);
+        match (kind_of(inode.mode), self.fs.cache) {
+            (FileKind::Directory, _) => Err(Errno::EISDIR),
+            // 普通のファイル:ページキャッシュを通す。ないページはディスクから 1 ページ分読む
+            (FileKind::Regular, Some(cache)) => {
+                let len = (buf.len() as u64).min(inode.size.saturating_sub(offset)) as usize;
+                cache.read(
+                    self.fs.file_key(self.ino),
+                    offset,
+                    &mut buf[..len],
+                    |at, page| self.fs.read_file(&inode, at, page).map(|_| ()),
+                )?;
+                Ok(len)
+            }
+            _ => self.fs.read_file(&inode, offset, buf),
         }
-        self.fs.read_file(&inode, offset, buf)
     }
 
     fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
@@ -1194,6 +1232,9 @@ impl File for Ext2File {
                     return Err(Errno::EISDIR);
                 }
                 let n = self.fs.write_file(&mut inode, offset + done as u64, part)?;
+                if let Some(c) = self.fs.cache {
+                    c.write(self.fs.file_key(self.ino), offset + done as u64, &part[..n]);
+                }
                 (inode.mtime, inode.ctime) = (now_secs(), now_secs());
                 self.fs.write_inode(self.ino, &inode)?;
                 Ok(n)
@@ -1224,6 +1265,14 @@ pub struct Ext2 {
 impl Ext2 {
     /// ディスクの中の ext2 を読む。ext2 でなければ `EINVAL`。
     pub fn new(disk: SharedDisk) -> Result<Self, Errno> {
+        Self::with_page_cache(disk, crate::fs::page_cache::global())
+    }
+
+    /// `new` と同じ。ファイルの中身を `cache` に残す(None なら残さない)
+    pub fn with_page_cache(
+        disk: SharedDisk,
+        cache: Option<&'static PageCache>,
+    ) -> Result<Self, Errno> {
         let mut sb = [0u8; 1024];
         let probe = Inner {
             disk: disk.clone(),
@@ -1240,6 +1289,8 @@ impl Ext2 {
             tx: crate::sync::SpinLock::new(None),
             running: crate::sync::SpinLock::new(alloc::collections::BTreeMap::new()),
             journal_state: crate::sync::SpinLock::new(None),
+            cache: None,
+            fs_id: 0,
         };
         probe.read_bytes(1024, &mut sb)?;
         if le16(&sb, 56) != MAGIC {
@@ -1280,6 +1331,8 @@ impl Ext2 {
                 tx: crate::sync::SpinLock::new(None),
                 running: crate::sync::SpinLock::new(alloc::collections::BTreeMap::new()),
                 journal_state: crate::sync::SpinLock::new(None),
+                cache,
+                fs_id: crate::fs::page_cache::new_fs_id(),
             }),
         };
         // ext3 のジャーナル:前に書きかけで止まっていたら、コミット済みのものを書き直す。
@@ -1905,6 +1958,79 @@ mod write_tests {
         let n = f.read(0, &mut out).unwrap();
         assert_eq!(n, out.len());
         out
+    }
+
+    /// 読んだブロックの数を数えるディスク
+    struct CountingDisk(SharedDisk, Arc<core::sync::atomic::AtomicUsize>);
+
+    impl hal::block::BlockDevice for CountingDisk {
+        fn block_count(&self) -> u64 {
+            self.0.lock().block_count()
+        }
+        fn read_block(
+            &mut self,
+            lba: u64,
+            buf: &mut [u8; hal::block::BLOCK_SIZE],
+        ) -> Result<(), hal::block::BlockError> {
+            self.1.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.0.lock().read_block(lba, buf)
+        }
+        fn write_block(
+            &mut self,
+            lba: u64,
+            buf: &[u8; hal::block::BLOCK_SIZE],
+        ) -> Result<(), hal::block::BlockError> {
+            self.0.lock().write_block(lba, buf)
+        }
+    }
+
+    #[test]
+    fn the_page_cache_keeps_file_contents_and_stays_up_to_date() {
+        use crate::fs::page_cache::PageCache;
+        let reads = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let disk = shared(Box::new(CountingDisk(blank(), reads.clone())));
+        let cache: &'static PageCache = Box::leak(Box::new(PageCache::new(
+            crate::mm::user::tests::FakePhys::leak(),
+            64,
+        )));
+        let fs = Ext2::with_page_cache(disk.clone(), Some(cache)).unwrap();
+        let data: Vec<u8> = (0..10000).map(|i| (i % 251) as u8).collect();
+        fs.create("/f", 0o644).unwrap().write(0, &data).unwrap();
+        assert_eq!(read_all(&fs, "/f"), data);
+        // 2 回目は、ファイルの中身をディスクから読まない(inode などのメタデータだけ)
+        let f = fs.lookup("/f").unwrap();
+        let before = reads.load(core::sync::atomic::Ordering::Relaxed);
+        let mut buf = std::vec![0u8; 10000];
+        for _ in 0..3 {
+            assert_eq!(f.read(0, &mut buf), Ok(10000));
+        }
+        let extra = reads.load(core::sync::atomic::Ordering::Relaxed) - before;
+        assert!(extra < 10, "read {extra} sectors for cached data");
+        assert_eq!(buf, data);
+        // 書き込みは、キャッシュにも届く
+        f.write(4095, b"XYZ").unwrap();
+        assert_eq!(f.read(4094, &mut buf[..5]), Ok(5));
+        assert_eq!(&buf[..5], &[data[4094], b'X', b'Y', b'Z', data[4098]]);
+        // 切り詰めて伸ばすと、消えたところは 0
+        f.truncate(100).unwrap();
+        f.truncate(5000).unwrap();
+        assert_eq!(f.read(98, &mut buf[..4]), Ok(4));
+        assert_eq!(&buf[..4], &[data[98], data[99], 0, 0]);
+        assert_eq!(f.read(4096, &mut buf[..2]), Ok(2));
+        assert_eq!(&buf[..2], &[0, 0]);
+        // 消して作り直すと、同じ inode 番号でも古い中身は見えない
+        let ino = f.stat().ino;
+        drop(f);
+        fs.unlink("/f", false).unwrap();
+        let g = fs.create("/g", 0o644).unwrap();
+        assert_eq!(g.stat().ino, ino, "the inode number is reused");
+        g.write(0, b"fresh").unwrap();
+        assert_eq!(read_all(&fs, "/g"), b"fresh");
+        // 別のマウントは別のページ
+        drop(g);
+        drop(fs);
+        assert_eq!(cache.stats().0, 0, "unmounting drops the pages");
+        fsck(&disk);
     }
 
     #[test]

@@ -114,10 +114,12 @@ fn uptime() -> String {
 fn meminfo() -> String {
     let (free, total) = crate::mm::frame_stats();
     let kb = |frames: usize| frames * 4;
+    let cached = crate::fs::page_cache::global().map_or(0, |c| c.stats().0);
     format!(
-        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nHeapFree:       {:8} kB\n",
+        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nCached:         {:8} kB\nHeapFree:       {:8} kB\n",
         kb(total),
         kb(free),
+        kb(cached),
         crate::mm::HEAP.free_bytes() / 1024
     )
 }

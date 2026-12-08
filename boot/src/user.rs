@@ -650,6 +650,9 @@ fn vfs() -> (Arc<Vfs>, Arc<dyn File>) {
         let console = Arc::new(ConsoleFile::new(Box::new(kernel::console::Global)));
         // 読む人がいなくても入力を見る(^C で、端末を読んでいない前面のジョブも止められるように)
         kernel::fs::devfs::start_input_thread(console.clone());
+        // ディスクのファイルの中身を残すページキャッシュ(物理メモリの 4 分の 1 まで。
+        // 足りなくなったら、使っていないページから返す)
+        kernel::fs::page_cache::init(&KERNEL_PHYS, kernel::mm::frame_stats().1 / 4);
         let mut mounts = disk_filesystems();
         let root_at = mounts
             .iter()
