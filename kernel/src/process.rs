@@ -362,6 +362,9 @@ pub struct ProcessTable {
     details: SpinLock<BTreeMap<(Pid, u32), crate::signal::SigDetail>>,
     /// 終わったプロセス:番号 → (親の番号, 終わり方)
     zombies: SpinLock<BTreeMap<Pid, (Pid, ExitStatus)>>,
+    /// exit_group で終わり方をもう残したグループ(最初のスレッドが exit したら外す)。
+    /// ゾンビがあるかで決めると、その間に親が回収したとき、exit がもう一度ゾンビを残してしまう
+    group_exited: SpinLock<alloc::collections::BTreeSet<Pid>>,
     /// 止まっている、または止まった・続いたことを親にまだ報告していないプロセス(tgid)
     stops: SpinLock<BTreeMap<Pid, StopState>>,
     /// プロセス(tgid)ごとの、もういない CPU 時間(終わったスレッドの分と、回収した子の分)
@@ -394,6 +397,7 @@ impl ProcessTable {
             masks: SpinLock::new(BTreeMap::new()),
             details: SpinLock::new(BTreeMap::new()),
             zombies: SpinLock::new(BTreeMap::new()),
+            group_exited: SpinLock::new(alloc::collections::BTreeSet::new()),
             stops: SpinLock::new(BTreeMap::new()),
             usage: SpinLock::new(BTreeMap::new()),
         }
@@ -860,8 +864,8 @@ impl ProcessTable {
         }
         // pidfd で終わるのを待っている人(poll / epoll)を起こす
         crate::wait::POLL_WQ.wake_all();
-        // exit_group で、終わり方はもう残してある
-        if tgid == pid && !self.zombies.lock().contains_key(&pid) {
+        // exit_group で、終わり方はもう残してある(親がもう回収したかもしれない)
+        if tgid == pid && !self.group_exited.lock().remove(&pid) {
             self.add_zombie(pid, ppid, status);
         }
     }
@@ -871,7 +875,18 @@ impl ProcessTable {
     /// このあと自分で `exit` する
     pub fn exit_group(&self, me: Pid, tgid: Pid, status: ExitStatus) {
         let ppid = self.info.lock().get(&tgid).map_or(0, |i| i.ppid);
-        if !self.zombies.lock().contains_key(&tgid) {
+        // 2 つのスレッドが同時に exit_group しても、残すのは最初の 1 回だけ。
+        // 印は最初のスレッドの exit で外すので、最初のスレッドがもういなければ付けない
+        // (付けたままだと、番号を使い回した次のプロセスがゾンビを残せない)
+        let first = {
+            let mut done = self.group_exited.lock();
+            if self.info.lock().contains_key(&tgid) {
+                done.insert(tgid)
+            } else {
+                !self.zombies.lock().contains_key(&tgid)
+            }
+        };
+        if first {
             self.add_zombie(tgid, ppid, status);
         }
         for t in self.threads_of(tgid) {
@@ -1112,6 +1127,19 @@ mod tests {
         assert!(!table.contains(5), "memory is released at exit");
         assert_eq!(table.try_wait(5), Some(ExitStatus::Code(42)));
         assert_eq!(table.try_wait(5), None, "collected only once");
+    }
+
+    #[test]
+    fn a_child_reaped_between_exit_group_and_exit_is_reported_once() {
+        // _exit:exit_group で終わり方を残し、そのあとスレッドが exit する。その間に、親が
+        // ほかのコアでゾンビを回収しても、exit がもう一度ゾンビを残してはいけない
+        let table = ProcessTable::new();
+        let (p, _) = process();
+        table.insert(5, p);
+        table.exit_group(5, 5, ExitStatus::Code(7));
+        assert_eq!(table.try_wait(5), Some(ExitStatus::Code(7)));
+        table.exit(5, ExitStatus::Code(7));
+        assert_eq!(table.try_wait(5), None, "reported only once");
     }
 
     #[test]
