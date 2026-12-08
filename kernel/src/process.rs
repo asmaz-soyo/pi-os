@@ -358,6 +358,8 @@ pub struct ProcessTable {
     signals: SpinLock<BTreeMap<Pid, u64>>,
     /// スレッドのマスクの写し(`Process::set_sig_blocked` が書く)
     masks: SpinLock<BTreeMap<Pid, u64>>,
+    /// 保留中のシグナルに添えた情報(スレッド, 番号)。タイマのシグナルだけ
+    details: SpinLock<BTreeMap<(Pid, u32), crate::signal::SigDetail>>,
     /// 終わったプロセス:番号 → (親の番号, 終わり方)
     zombies: SpinLock<BTreeMap<Pid, (Pid, ExitStatus)>>,
     /// 止まっている、または止まった・続いたことを親にまだ報告していないプロセス(tgid)
@@ -390,6 +392,7 @@ impl ProcessTable {
             info: SpinLock::new(BTreeMap::new()),
             signals: SpinLock::new(BTreeMap::new()),
             masks: SpinLock::new(BTreeMap::new()),
+            details: SpinLock::new(BTreeMap::new()),
             zombies: SpinLock::new(BTreeMap::new()),
             stops: SpinLock::new(BTreeMap::new()),
             usage: SpinLock::new(BTreeMap::new()),
@@ -595,24 +598,62 @@ impl ProcessTable {
     /// スレッド(最初のスレッドを先に見る。Linux と同じ)。全部がブロックしていれば最初のスレッドで
     /// 保留にする。`sig` が 0 なら、いるかを確かめるだけ。いなければ ESRCH
     pub fn send_group(&self, tgid: Pid, sig: u32) -> Result<(), crate::Errno> {
+        let target = self.group_target(tgid, sig)?;
+        if sig != 0 {
+            self.send(target, sig);
+        }
+        Ok(())
+    }
+
+    /// プロセスに送るシグナルを受け取るスレッド(send_group を見よ)
+    fn group_target(&self, tgid: Pid, sig: u32) -> Result<Pid, crate::Errno> {
         let mut threads = self.threads_of(tgid);
         if threads.is_empty() {
             return Err(crate::Errno::ESRCH);
         }
         // 最初のスレッド(番号がグループと同じ)を先頭に
         threads.sort_by_key(|&t| t != tgid);
-        if sig == 0 {
-            return Ok(()); // いるかどうかを確かめるだけ
-        }
-        let blocked =
-            |t: &Pid| self.masks.lock().get(t).copied().unwrap_or(0) & crate::signal::bit(sig) != 0;
-        let target = threads
+        let blocked = |t: &Pid| {
+            sig != 0
+                && self.masks.lock().get(t).copied().unwrap_or(0) & crate::signal::bit(sig) != 0
+        };
+        Ok(threads
             .iter()
             .copied()
             .find(|t| !blocked(t))
-            .unwrap_or(threads[0]);
+            .unwrap_or(threads[0]))
+    }
+
+    /// タイマのシグナルを送る:プロセス `tgid` に(`thread` があればそのスレッドに)、情報を添えて。
+    /// 同じタイマのシグナルがまだ保留中なら、送らずにその取りこぼしの回数を増やす(Linux と同じ)。
+    /// そのシグナルに残った取りこぼしの回数を返す(相手がいなければ None)
+    pub fn send_timer(
+        &self,
+        tgid: Pid,
+        thread: Option<Pid>,
+        sig: u32,
+        detail: crate::signal::SigDetail,
+    ) -> Option<u32> {
+        let target = match thread {
+            Some(t) if self.group_of(t) == Some(tgid) => t,
+            Some(_) => return None,
+            None => self.group_target(tgid, sig).ok()?,
+        };
+        let pending = self.pending(target) & crate::signal::bit(sig) != 0;
+        {
+            let mut details = self.details.lock();
+            if let Some(d) = details.get_mut(&(target, sig))
+                && pending
+                && d.code == detail.code
+                && d.pid == detail.pid
+            {
+                d.uid = d.uid.saturating_add(1).saturating_add(detail.uid);
+                return Some(d.uid);
+            }
+            details.insert((target, sig), detail);
+        }
         self.send(target, sig);
-        Ok(())
+        Some(detail.uid)
     }
 
     /// スレッド `tid` のグループ
@@ -627,11 +668,48 @@ impl ProcessTable {
 
     /// マスクされていない保留中のシグナルを 1 つ取り出す(いちばん小さい番号)
     pub fn take_signal(&self, tid: Pid, blocked: u64) -> Option<u32> {
-        let mut signals = self.signals.lock();
-        let pending = signals.get_mut(&tid)?;
-        let sig = crate::signal::next(*pending, blocked)?;
-        *pending &= !crate::signal::bit(sig);
-        Some(sig)
+        self.take_signal_detail(tid, blocked).map(|(sig, _)| sig)
+    }
+
+    /// プロセス `tgid` のタイマ `id` の、まだ受け取られていないシグナルを捨てる
+    /// (timer_settime と timer_delete。古い設定のシグナルが後から届かないように。Linux と同じ)
+    pub fn cancel_timer_signal(&self, tgid: Pid, id: u32) {
+        let stale: Vec<(Pid, u32)> = self
+            .details
+            .lock()
+            .iter()
+            .filter(|(_, d)| d.code == crate::signal::SI_TIMER && d.pid == id)
+            .map(|(&key, _)| key)
+            .filter(|&(tid, _)| self.group_of(tid) == Some(tgid))
+            .collect();
+        for (tid, sig) in stale {
+            self.details.lock().remove(&(tid, sig));
+            if let Some(p) = self.signals.lock().get_mut(&tid) {
+                *p &= !crate::signal::bit(sig);
+            }
+        }
+    }
+
+    /// `take_signal` と同じく取り出し、添えた情報(タイマのシグナルなら)も返す
+    pub fn take_signal_detail(
+        &self,
+        tid: Pid,
+        blocked: u64,
+    ) -> Option<(u32, Option<crate::signal::SigDetail>)> {
+        let sig = {
+            let mut signals = self.signals.lock();
+            let pending = signals.get_mut(&tid)?;
+            let sig = crate::signal::next(*pending, blocked)?;
+            *pending &= !crate::signal::bit(sig);
+            sig
+        };
+        let detail = self.details.lock().remove(&(tid, sig));
+        if let Some(d) = detail
+            && d.code == crate::signal::SI_TIMER
+        {
+            crate::itimer::delivered(self.group_of(tid).unwrap_or(tid), d.pid, d.uid);
+        }
+        Some((sig, detail))
     }
 
     /// マスクの写しを書く
@@ -761,6 +839,7 @@ impl ProcessTable {
         let info = self.info.lock().remove(&pid);
         self.signals.lock().remove(&pid);
         self.masks.lock().remove(&pid);
+        self.details.lock().retain(|&(t, _), _| t != pid);
         let process = self.live.lock().remove(&pid);
         // 表から取り出されたまま終わることもあるので、親は info からも引く
         let ppid = process

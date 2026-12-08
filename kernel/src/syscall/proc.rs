@@ -220,6 +220,8 @@ fn exec_inner(p: &mut Process, path: u64, argv: u64, envp: u64) -> Result<(u64, 
     p.entry = loaded;
     p.mem.set_brk(loaded.brk);
     p.mem.set_mmap_next(MMAP_BASE);
+    // POSIX タイマは新しいプログラムに引き継がない(区間タイマは残る)
+    crate::itimer::forget_posix(p.process_id());
     Ok((loaded.entry, loaded.sp))
 }
 

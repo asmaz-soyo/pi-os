@@ -38,6 +38,8 @@ pub struct SigInfo {
     pub uid: u32,
     /// 例外のシグナル(SIGILL、SIGSEGV など)の si_addr。pid と uid と同じ場所に入る
     pub addr: Option<u64>,
+    /// si_value(タイマのシグナル。24 バイト目)
+    pub value: u64,
 }
 
 /// シグナル用のスタック(stack_t)
@@ -71,6 +73,7 @@ pub fn write_frame(
         None => {
             put(16, &info.pid.to_le_bytes());
             put(20, &info.uid.to_le_bytes());
+            put(24, &info.value.to_le_bytes());
         }
     }
     // ucontext
@@ -181,6 +184,7 @@ mod tests {
             pid: 42,
             uid: 0,
             addr: None,
+            value: 0x77,
         };
         let stack = Stack {
             sp: 0x5000_0000,
@@ -198,6 +202,7 @@ mod tests {
             42,
             "si_pid"
         );
+        assert_eq!(u64_at(&buf[..], 24), 0x77, "si_value");
         assert_eq!(u64_at(&buf[..], UC_STACK), 0x5000_0000, "uc_stack.ss_sp");
         assert_eq!(u64_at(&buf[..], UC_STACK + 16), 0x4000, "uc_stack.ss_size");
         assert_eq!(u64_at(&buf[..], UC_SIGMASK), 0b1010, "uc_sigmask");

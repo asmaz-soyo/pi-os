@@ -833,6 +833,7 @@ pub const COMPAT_CASES: &[(&str, &[&str])] = &[
     ("jobstop", &[]),
     ("pty", &[]),
     ("ipv6", &[]),
+    ("posixtimer", &[]),
     ("busybox", &["echo", "hello", "world"]),
     ("busybox", &["seq", "3"]),
     ("busybox", &["uname", "-sm"]),

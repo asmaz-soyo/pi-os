@@ -65,6 +65,11 @@
 | 101 | `nanosleep` | 2 |
 | 102 | `getitimer` | 2 |
 | 103 | `setitimer` | 3 |
+| 107 | `timer_create` | 3 |
+| 108 | `timer_gettime` | 2 |
+| 109 | `timer_getoverrun` | 1 |
+| 110 | `timer_settime` | 4 |
+| 111 | `timer_delete` | 1 |
 | 112 | `clock_settime` | 2 |
 | 113 | `clock_gettime` | 2 |
 | 114 | `clock_getres` | 2 |
@@ -84,6 +89,7 @@
 | 134 | `rt_sigaction` | 4 |
 | 135 | `rt_sigprocmask` | 4 |
 | 136 | `rt_sigpending` | 2 |
+| 137 | `rt_sigtimedwait` | 4 |
 | 139 | `rt_sigreturn` | 0 |
 | 142 | `reboot` | 4 |
 | 143 | `setregid` | 2 |
@@ -154,4 +160,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 148 個
+合計 154 個

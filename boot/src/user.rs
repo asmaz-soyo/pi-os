@@ -344,7 +344,7 @@ fn fault_signal(frame: &mut TrapFrame) {
                 frame.far
             );
         }
-        if deliver(pid, frame, sig, act, Some((code, addr))) {
+        if deliver(pid, frame, sig, act, Info::Fault(code, addr)) {
             return;
         }
         // フレームを積めない(スタックが壊れている):Linux と同じく SIGSEGV で終わる
@@ -374,7 +374,7 @@ pub(crate) fn before_return_to_user(frame: &mut TrapFrame) {
     }
     loop {
         let blocked = PROCESSES.with(pid, |p| p.sig_blocked).unwrap_or(0);
-        let Some(sig) = PROCESSES.take_signal(pid, blocked) else {
+        let Some((sig, detail)) = PROCESSES.take_signal_detail(pid, blocked) else {
             break;
         };
         let disposition = PROCESSES
@@ -397,7 +397,7 @@ pub(crate) fn before_return_to_user(frame: &mut TrapFrame) {
                 {
                     rewind(frame, x0);
                 }
-                if !deliver(pid, frame, sig, act, None) {
+                if !deliver(pid, frame, sig, act, Info::Detail(detail)) {
                     // フレームを積めない(スタックが壊れている):Linux と同じく SIGSEGV で終わる
                     terminate(pid, kernel::signal::SIGSEGV);
                 }
@@ -431,15 +431,23 @@ fn terminate(pid: kernel::process::Pid, sig: u32) -> ! {
     finish(status)
 }
 
+/// ハンドラに渡す siginfo の中身
+enum Info {
+    /// 例外から来たシグナル:(si_code, si_addr)
+    Fault(i32, u64),
+    /// 送られたシグナル:添えた情報(タイマのシグナルなら)
+    Detail(Option<kernel::signal::SigDetail>),
+}
+
 /// ハンドラを呼ぶ:ユーザーのスタック(SA_ONSTACK なら別のスタック)にシグナルフレームを積み、
 /// マスクを足して、ハンドラから始めるようにレジスタを変える
-/// `fault` は例外から来たシグナルの (si_code, si_addr)
+/// `info` は siginfo に書く中身
 fn deliver(
     pid: kernel::process::Pid,
     frame: &mut TrapFrame,
     sig: u32,
     act: SigAction,
-    fault: Option<(i32, u64)>,
+    info: Info,
 ) -> bool {
     use arch_aarch64::signal::{FRAME_SIZE, SigInfo, Stack};
     use kernel::signal::{SA_NODEFER, SA_ONSTACK, SA_RESETHAND, bit};
@@ -464,11 +472,24 @@ fn deliver(
             },
             size: alt_size,
         };
-        let info = SigInfo {
-            signo: sig as i32,
-            code: fault.map_or(0, |(code, _)| code),
-            addr: fault.map(|(_, addr)| addr),
-            ..SigInfo::default()
+        let info = match info {
+            Info::Fault(code, addr) => SigInfo {
+                signo: sig as i32,
+                code,
+                addr: Some(addr),
+                ..SigInfo::default()
+            },
+            Info::Detail(d) => {
+                let d = d.unwrap_or_default();
+                SigInfo {
+                    signo: sig as i32,
+                    code: d.code,
+                    pid: d.pid,
+                    uid: d.uid,
+                    addr: None,
+                    value: d.value,
+                }
+            }
         };
         let addr = arch_aarch64::signal::frame_address(top);
         let mut buf = Box::new([0u8; FRAME_SIZE]);

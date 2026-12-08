@@ -248,3 +248,119 @@ pub fn epoll_pwait(
         reg.sleep(wake_at);
     }
 }
+
+const SIGEV_SIGNAL: i32 = 0;
+const SIGEV_NONE: i32 = 1;
+const SIGEV_THREAD_ID: i32 = 4;
+const CLOCK_REALTIME: u64 = 0;
+const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_BOOTTIME: u64 = 7;
+
+/// timer_t の番号(int)。負なら EINVAL
+fn timer_id(id: u64) -> Result<u32, Errno> {
+    u32::try_from(id as i32).map_err(|_| Errno::EINVAL)
+}
+
+/// timer_create(clockid, sevp, timerid):POSIX タイマを作る(止まった状態で)。
+/// 時計は REALTIME、MONOTONIC、BOOTTIME(CPU 時間の時計はまだない)。
+/// sevp が NULL なら、期限に SIGALRM をプロセスへ(値はタイマの番号)
+pub fn timer_create(p: &mut Process, clock: u64, sevp: u64, idp: u64) -> Result<u64, Errno> {
+    use crate::itimer::Notify;
+    if !matches!(clock, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        return Err(Errno::EINVAL);
+    }
+    let (notify, value) = if sevp == 0 {
+        (Notify::Group(crate::signal::SIGALRM), None)
+    } else {
+        // struct sigevent { sigval value; int signo; int notify; int tid; ... }
+        let mut b = [0u8; 20];
+        p.mem.copy_from_user(VirtAddr(sevp), &mut b)?;
+        let value = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let signo = i32::from_le_bytes(b[8..12].try_into().unwrap());
+        let how = i32::from_le_bytes(b[12..16].try_into().unwrap());
+        let tid = i32::from_le_bytes(b[16..20].try_into().unwrap());
+        let sig = || {
+            u32::try_from(signo)
+                .ok()
+                .filter(|&s| crate::signal::valid(s as u64))
+                .ok_or(Errno::EINVAL)
+        };
+        let notify = match how {
+            SIGEV_NONE => Notify::None,
+            SIGEV_SIGNAL => Notify::Group(sig()?),
+            // 自分のプロセスのスレッドだけ
+            SIGEV_THREAD_ID => {
+                let tid = u32::try_from(tid).map_err(|_| Errno::EINVAL)?;
+                if crate::process::PROCESSES.group_of(tid) != Some(p.process_id()) {
+                    return Err(Errno::EINVAL);
+                }
+                Notify::Thread(tid, sig()?)
+            }
+            // SIGEV_THREAD はライブラリ(musl)が SIGEV_THREAD_ID で作る
+            _ => return Err(Errno::EINVAL),
+        };
+        (notify, Some(value))
+    };
+    let pid = p.process_id();
+    let id = crate::itimer::create(pid, notify, value, clock == CLOCK_REALTIME)?;
+    if let Err(e) = p
+        .mem
+        .copy_to_user(VirtAddr(idp), &(id as i32).to_le_bytes())
+    {
+        let _ = crate::itimer::delete(pid, id);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+fn write_itimerspec(p: &mut Process, at: u64, (rest, interval): (u64, u64)) -> Result<(), Errno> {
+    let mut b = timespec_bytes(interval).to_vec();
+    b.extend(timespec_bytes(rest));
+    p.mem.copy_to_user(VirtAddr(at), &b)
+}
+
+/// timer_settime(id, flags, new, old):値 0 なら止める。TIMER_ABSTIME なら値は時計の時刻
+pub fn timer_settime(
+    p: &mut Process,
+    id: u64,
+    flags: u64,
+    new: u64,
+    old: u64,
+) -> Result<u64, Errno> {
+    let id = timer_id(id)?;
+    let pid = p.process_id();
+    let interval = read_timespec(p, new)?;
+    let value = read_timespec(p, new + 16)?;
+    let deadline = match (value, flags & TIMER_ABSTIME != 0) {
+        (0, _) => None,
+        (v, true) if crate::itimer::is_realtime(pid, id)? => Some(crate::time::realtime_to_boot(v)),
+        (v, true) => Some(v),
+        (v, false) => Some(crate::time::now_ns().saturating_add(v)),
+    };
+    let before = crate::itimer::arm(pid, id, deadline, interval)?;
+    crate::process::PROCESSES.cancel_timer_signal(pid, id);
+    if old != 0 {
+        write_itimerspec(p, old, before)?;
+    }
+    Ok(0)
+}
+
+/// timer_gettime(id, curr):(間隔, 残り)
+pub fn timer_gettime(p: &mut Process, id: u64, curr: u64) -> Result<u64, Errno> {
+    let now = crate::itimer::query(p.process_id(), timer_id(id)?)?;
+    write_itimerspec(p, curr, now)?;
+    Ok(0)
+}
+
+/// timer_getoverrun(id):最後に届いたシグナルのときに、取りこぼしていた回数
+pub fn timer_getoverrun(p: &mut Process, id: u64) -> Result<u64, Errno> {
+    Ok(crate::itimer::overrun(p.process_id(), timer_id(id)?)? as u64)
+}
+
+/// timer_delete(id)
+pub fn timer_delete(p: &mut Process, id: u64) -> Result<u64, Errno> {
+    let id = timer_id(id)?;
+    crate::itimer::delete(p.process_id(), id)?;
+    crate::process::PROCESSES.cancel_timer_signal(p.process_id(), id);
+    Ok(0)
+}

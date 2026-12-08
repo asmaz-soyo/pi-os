@@ -174,3 +174,60 @@ pub fn tgkill(p: &mut Process, tgid: Option<u64>, tid: u64, sig: u64) -> Result<
         _ => Err(Errno::ESRCH),
     }
 }
+
+/// siginfo_t(128 バイト)を書く。添えた情報がなければ si_code = SI_USER(0)
+fn write_siginfo(
+    p: &mut Process,
+    at: u64,
+    sig: u32,
+    detail: Option<crate::signal::SigDetail>,
+) -> Result<(), Errno> {
+    let d = detail.unwrap_or_default();
+    let mut b = [0u8; 128];
+    b[..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    b[8..12].copy_from_slice(&d.code.to_le_bytes());
+    b[16..20].copy_from_slice(&d.pid.to_le_bytes());
+    b[20..24].copy_from_slice(&d.uid.to_le_bytes());
+    b[24..32].copy_from_slice(&d.value.to_le_bytes());
+    p.mem.copy_to_user(VirtAddr(at), &b)
+}
+
+/// rt_sigtimedwait(set, info, timeout, sigsetsize):`set` のシグナルのどれかが来るまで待ち、
+/// 取り出して番号を返す(ハンドラは呼ばない。ふつうは前もってブロックしておく)。
+/// 待ち時間が過ぎたら EAGAIN、`set` にないシグナル(ブロックしていないもの)が来たら EINTR
+pub fn rt_sigtimedwait(
+    p: &mut Process,
+    set: u64,
+    info: u64,
+    timeout: u64,
+    size: u64,
+) -> Result<u64, Errno> {
+    use crate::signal::{SIGKILL, SIGSTOP, bit};
+    if size != 8 {
+        return Err(Errno::EINVAL);
+    }
+    let mut b = [0u8; 8];
+    p.mem.copy_from_user(VirtAddr(set), &mut b)?;
+    let wanted = u64::from_le_bytes(b) & !(bit(SIGKILL) | bit(SIGSTOP));
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        Some(crate::time::now_ns().saturating_add(super::time::read_timespec(p, timeout)?))
+    };
+    loop {
+        if let Some((sig, detail)) = PROCESSES.take_signal_detail(p.pid, !wanted) {
+            if info != 0 {
+                write_siginfo(p, info, sig, detail)?;
+            }
+            return Ok(sig as u64);
+        }
+        if PROCESSES.has_signal(p.pid, p.sig_blocked) {
+            return Err(Errno::EINTR);
+        }
+        if deadline.is_some_and(|d| crate::time::now_ns() >= d) {
+            return Err(Errno::EAGAIN);
+        }
+        // 送られると起こされる(PROCESSES.send が sched::wake する)
+        crate::sched::sleep_until(deadline.unwrap_or(u64::MAX));
+    }
+}

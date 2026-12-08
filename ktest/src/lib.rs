@@ -324,6 +324,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn posix_timers_signal_threads_and_count_overruns() {
+            assert_eq!(boot::run_program("/bin/posixtimer", &[b"posixtimer"]), Ok(0));
+        }
+
+        #[test_case]
         fn sched_setaffinity_moves_the_process_to_each_cpu() {
             assert_eq!(boot::run_program("/bin/affinity", &[b"affinity"]), Ok(0));
         }

@@ -33,6 +33,23 @@ pub const SIGWINCH: u32 = 28;
 /// いちばん大きい番号(リアルタイムシグナルを含む)
 pub const NSIG: u32 = 64;
 
+/// シグナルに添える情報(siginfo_t のうち、ビットだけでは分からないもの)。
+/// 今はタイマ(timer_create)のシグナルだけが持つ
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SigDetail {
+    /// si_code(SI_TIMER など)
+    pub code: i32,
+    /// siginfo の 16 バイト目(kill なら送り主の pid、タイマならタイマの番号)
+    pub pid: u32,
+    /// 20 バイト目(kill なら uid、タイマなら取りこぼした回数)
+    pub uid: u32,
+    /// 24 バイト目(sigev_value)
+    pub value: u64,
+}
+
+/// si_code:POSIX タイマの期限
+pub const SI_TIMER: i32 = -2;
+
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 

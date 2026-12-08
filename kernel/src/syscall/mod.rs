@@ -83,6 +83,11 @@ pub mod nr {
     pub const NANOSLEEP: u64 = 101;
     pub const GETITIMER: u64 = 102;
     pub const SETITIMER: u64 = 103;
+    pub const TIMER_CREATE: u64 = 107;
+    pub const TIMER_GETTIME: u64 = 108;
+    pub const TIMER_GETOVERRUN: u64 = 109;
+    pub const TIMER_SETTIME: u64 = 110;
+    pub const TIMER_DELETE: u64 = 111;
     pub const CLOCK_SETTIME: u64 = 112;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_GETRES: u64 = 114;
@@ -102,6 +107,7 @@ pub mod nr {
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGPENDING: u64 = 136;
+    pub const RT_SIGTIMEDWAIT: u64 = 137;
     pub const RT_SIGRETURN: u64 = 139;
     pub const REBOOT: u64 = 142;
     pub const SETREGID: u64 = 143;
@@ -365,6 +371,12 @@ table! {
     nr::NANOSLEEP, "nanosleep", 2 => |p, a| result(time::nanosleep(p, a[0]));
     nr::GETITIMER, "getitimer", 2 => |p, a| result(misc::getitimer(p, a[0], a[1]));
     nr::SETITIMER, "setitimer", 3 => |p, a| result(misc::setitimer(p, a[0], a[1], a[2]));
+    nr::TIMER_CREATE, "timer_create", 3 => |p, a| result(time::timer_create(p, a[0], a[1], a[2]));
+    nr::TIMER_GETTIME, "timer_gettime", 2 => |p, a| result(time::timer_gettime(p, a[0], a[1]));
+    nr::TIMER_GETOVERRUN, "timer_getoverrun", 1 => |p, a| result(time::timer_getoverrun(p, a[0]));
+    nr::TIMER_SETTIME, "timer_settime", 4
+        => |p, a| result(time::timer_settime(p, a[0], a[1], a[2], a[3]));
+    nr::TIMER_DELETE, "timer_delete", 1 => |p, a| result(time::timer_delete(p, a[0]));
     nr::CLOCK_SETTIME, "clock_settime", 2 => |p, a| result(misc::clock_settime(p, a[0], a[1]));
     nr::CLOCK_GETTIME, "clock_gettime", 2 => |p, a| result(misc::clock_gettime(p, a[0], a[1]));
     nr::CLOCK_GETRES, "clock_getres", 2 => |p, a| result(misc::clock_getres(p, a[0], a[1]));
@@ -394,6 +406,8 @@ table! {
     nr::RT_SIGPROCMASK, "rt_sigprocmask", 4
         => |p, a| result(signal::rt_sigprocmask(p, a[0], a[1], a[2], a[3]));
     nr::RT_SIGPENDING, "rt_sigpending", 2 => |p, a| result(signal::rt_sigpending(p, a[0], a[1]));
+    nr::RT_SIGTIMEDWAIT, "rt_sigtimedwait", 4
+        => |p, a| result(signal::rt_sigtimedwait(p, a[0], a[1], a[2], a[3]));
     nr::RT_SIGRETURN, "rt_sigreturn", 0 => |p, a| Action::SigReturn;
     nr::REBOOT, "reboot", 4 => |p, a| result(misc::reboot(p, a[0], a[1], a[2]));
     nr::SETREGID, "setregid", 2 => |p, a| result(cred::setregid(p, a[0], a[1]));
@@ -594,6 +608,8 @@ mod tests_socket;
 mod tests_symlink;
 #[cfg(test)]
 mod tests_time;
+#[cfg(test)]
+mod tests_timer;
 #[cfg(test)]
 mod tests_times;
 #[cfg(test)]
