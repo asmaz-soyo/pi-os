@@ -1,0 +1,15 @@
+# 学習ノートをまとめた「自作 OS の教科書」(mdBook)。
+#   mdbook build docs    → target/book/index.html
+#   mdbook serve docs    → http://localhost:3000 で読む(書き換えると読み直す)
+# 目次(SUMMARY.md)は `cargo xtask docs` がノートの見出しから作る。手で編集しない
+[book]
+title = "Pi-OS:自作 OS の教科書"
+language = "ja"
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[output.html]
+default-theme = "light"

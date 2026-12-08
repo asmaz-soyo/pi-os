@@ -22,7 +22,7 @@ openat との違い:
 | resolve | 意味 | 破ったら |
 | --- | --- | --- |
 | `RESOLVE_NO_XDEV` | マウントをまたがない | EXDEV |
-| `RESOLVE_NO_MAGICLINKS` | マジックリンク(/proc/<pid>/exe など)を通らない | ELOOP |
+| `RESOLVE_NO_MAGICLINKS` | マジックリンク(`/proc/<pid>/exe` など)を通らない | ELOOP |
 | `RESOLVE_NO_SYMLINKS` | どのリンクも通らない | ELOOP |
 | `RESOLVE_BENEATH` | dirfd の外に出ない(絶対パス、`..` で上へ、外を指すリンク) | EXDEV |
 | `RESOLVE_IN_ROOT` | dirfd を `/` として扱う(`..` は根にとどまり、絶対パスのリンクも dirfd から) | — |

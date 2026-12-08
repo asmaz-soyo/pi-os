@@ -283,6 +283,7 @@ fn ci_plan_runs_checks_then_all_test_layers_then_builds() {
         "generate docs/generated/syscalls.md (check)".to_string(),
         "generate docs/generated/bsp.md (check)".to_string(),
         "generate docs/generated/tracepoints.md (check)".to_string(),
+        "generate docs/SUMMARY.md (check)".to_string(),
         "cargo fmt --all --check".to_string(),
         format!("cargo clippy --workspace {EXCLUDES} --all-targets --all-features -- -D warnings"),
     ];
@@ -514,8 +515,83 @@ fn every_generated_doc_has_a_step() {
             "generate docs/generated/syscalls.md",
             "generate docs/generated/bsp.md",
             "generate docs/generated/tracepoints.md",
+            "generate docs/SUMMARY.md",
         ]
     );
+}
+
+/// (docs からのパス, 最初の見出し)
+fn page(path: &str, title: &str) -> (String, String) {
+    (path.to_string(), title.to_string())
+}
+
+#[test]
+fn the_book_summary_orders_the_notes_like_a_textbook() {
+    let pages = [
+        page("notes/p2-10-ten.md", "フェーズ2-10 十"),
+        page("notes/p2-9-nine.md", "フェーズ2-9 九"),
+        page("notes/m1-02-b.md", "M1-02 B"),
+        page("notes/m1-01-a.md", "M1-01 A"),
+        page("notes/m6-01-js.md", "M6-01 JS"),
+        page("notes/p3-01-stats.md", "フェーズ3-01 統計"),
+        page("milestones/m1-uart.md", "M1 UART"),
+        page("milestones/README.md", "マイルストーン"),
+        page("concept.md", "コンセプト"),
+        page("architecture.md", "構成"),
+        page("plan.md", "計画"),
+        page("adr/0002-b.md", "ADR-0002: B"),
+        page("adr/0001-a.md", "ADR-0001: A"),
+        page("adr/template.md", "ADR-XXXX"),
+        page("generated/syscalls.md", "システムコール"),
+        page("generated/README.md", "自動生成ドキュメント"),
+        page("SUMMARY.md", "目次"),
+    ];
+    let md = book_summary(&pages);
+    assert!(md.starts_with("<!-- cargo xtask docs で生成。手で編集しない -->"));
+    let expected = "# Summary
+
+[コンセプト](concept.md)
+- [構成](architecture.md)
+- [計画](plan.md)
+
+# フェーズ1:qjs hello.js まで
+
+- [マイルストーン](milestones/README.md)
+- [M1 UART](milestones/m1-uart.md)
+  - [M1-01 A](notes/m1-01-a.md)
+  - [M1-02 B](notes/m1-02-b.md)
+- [M6-01 JS](notes/m6-01-js.md)
+
+# フェーズ2:Linux のプログラムを無改造で
+
+- [フェーズ2-9 九](notes/p2-9-nine.md)
+- [フェーズ2-10 十](notes/p2-10-ten.md)
+
+# フェーズ3:観察と計測、マルチコア
+
+- [フェーズ3-01 統計](notes/p3-01-stats.md)
+
+# 設計判断(ADR)
+
+- [ADR-0001: A](adr/0001-a.md)
+- [ADR-0002: B](adr/0002-b.md)
+
+# 自動生成の一覧
+
+- [自動生成ドキュメント](generated/README.md)
+- [システムコール](generated/syscalls.md)
+";
+    assert_eq!(md.split_once('\n').unwrap().1, expected);
+}
+
+#[test]
+fn every_note_has_a_title_for_the_book() {
+    // ノートの最初の行は「# 見出し」(目次の名前になる)
+    let pages = book_pages(&root_dir()).unwrap();
+    assert!(pages.len() > 100);
+    for (path, title) in &pages {
+        assert!(!title.is_empty(), "{path} has no heading");
+    }
 }
 
 #[test]

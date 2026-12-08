@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
 use xtask::{Cmd, Step, compare_snapshot, normalize_output, parse, plan, render_doc};
@@ -18,10 +18,7 @@ fn main() -> ExitCode {
 }
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives directly under the workspace root")
-        .to_path_buf()
+    xtask::root_dir()
 }
 
 fn execute(step: &Step) -> Result<(), String> {

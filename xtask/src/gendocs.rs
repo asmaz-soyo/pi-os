@@ -15,8 +15,11 @@ pub const BSP_DOC: &str = "docs/generated/bsp.md";
 /// トレースポイントの一覧
 pub const TRACEPOINT_DOC: &str = "docs/generated/tracepoints.md";
 
+/// mdBook の目次(`docs/book.toml` の本の、章の並び)
+pub const BOOK_SUMMARY: &str = "docs/SUMMARY.md";
+
 /// 生成するドキュメント(この順で作る)
-pub const GENERATED_DOCS: [&str; 3] = [SYSCALL_DOC, BSP_DOC, TRACEPOINT_DOC];
+pub const GENERATED_DOCS: [&str; 4] = [SYSCALL_DOC, BSP_DOC, TRACEPOINT_DOC, BOOK_SUMMARY];
 
 const HEADER: &str = "<!-- cargo xtask docs で生成。手で編集しない -->\n";
 
@@ -58,6 +61,7 @@ pub fn render_doc(path: &str, root: &Path) -> Result<String, String> {
                 .collect();
             Ok(bsp_table_markdown(&sources))
         }
+        BOOK_SUMMARY => Ok(book_summary(&book_pages(root)?)),
         other => Err(format!("{other}: not a generated document")),
     }
 }
@@ -295,6 +299,141 @@ pub fn bsp_table_markdown(bsps: &[BspSource]) -> String {
         for (name, value, doc) in top_level_consts(b.main_rs) {
             md.push_str(&format!("| `{name}` | `{value}` | {doc} |\n"));
         }
+    }
+    md
+}
+
+/// リポジトリのルート
+pub fn root_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives directly under the workspace root")
+        .to_path_buf()
+}
+
+/// 本に入れるページ:docs の中の Markdown の (docs からのパス, 最初の見出し)
+pub fn book_pages(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let docs = root.join("docs");
+    let mut pages = Vec::new();
+    for dir in ["", "milestones", "notes", "adr", "generated"] {
+        let entries = std::fs::read_dir(docs.join(dir)).map_err(|e| format!("docs/{dir}: {e}"))?;
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let title = text
+                .lines()
+                .find_map(|l| l.strip_prefix("# "))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let rel = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            pages.push((rel, title));
+        }
+    }
+    Ok(pages)
+}
+
+/// ノートのファイル名の並べ方:(フェーズ・マイルストーン, 番号)。`p2-9` は `p2-10` より前
+fn note_key(name: &str) -> (String, u32) {
+    let mut parts = name.split('-');
+    let group = parts.next().unwrap_or("").to_string();
+    let number = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    (group, number)
+}
+
+/// mdBook の目次(SUMMARY.md)。教科書のように、はじめに → フェーズ1(マイルストーンと、その中の
+/// ノート)→ フェーズ2 → フェーズ3 → ADR → 自動生成の一覧、の順に並べる
+pub fn book_summary(pages: &[(String, String)]) -> String {
+    let title = |path: &str| {
+        pages
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| path.to_string())
+    };
+    let link = |path: &str| format!("[{}]({path})", title(path));
+    let in_dir = |dir: &str| {
+        let mut v: Vec<&str> = pages
+            .iter()
+            .filter_map(|(p, _)| {
+                p.strip_prefix(dir)
+                    .filter(|n| !n.contains('/'))
+                    .map(|_| p.as_str())
+            })
+            .collect();
+        v.sort_by_key(|p| {
+            let name = p.rsplit('/').next().unwrap_or(p);
+            (name != "README.md", note_key(name), name.to_string())
+        });
+        v
+    };
+    let notes = in_dir("notes/");
+    let notes_of = |group: &str| -> Vec<&str> {
+        notes
+            .iter()
+            .copied()
+            .filter(|p| note_key(&p["notes/".len()..]).0 == group)
+            .collect()
+    };
+    let mut md = format!("{HEADER}# Summary\n\n");
+    md.push_str(&format!("{}\n", link("concept.md")));
+    for p in ["architecture.md", "plan.md"] {
+        md.push_str(&format!("- {}\n", link(p)));
+    }
+
+    md.push_str("\n# フェーズ1:qjs hello.js まで\n\n");
+    let milestones = in_dir("milestones/");
+    let mut groups: Vec<String> = notes
+        .iter()
+        .map(|p| note_key(&p["notes/".len()..]).0)
+        .filter(|g| g.starts_with('m'))
+        .collect();
+    groups.dedup();
+    for m in milestones.iter().filter(|p| p.ends_with("README.md")) {
+        md.push_str(&format!("- {}\n", link(m)));
+    }
+    for g in groups {
+        let milestone = milestones
+            .iter()
+            .find(|p| p["milestones/".len()..].starts_with(&format!("{g}-")));
+        let indent = match milestone {
+            Some(m) => {
+                md.push_str(&format!("- {}\n", link(m)));
+                "  "
+            }
+            None => "",
+        };
+        for n in notes_of(&g) {
+            md.push_str(&format!("{indent}- {}\n", link(n)));
+        }
+    }
+    for (group, heading) in [
+        ("p2", "フェーズ2:Linux のプログラムを無改造で"),
+        ("p3", "フェーズ3:観察と計測、マルチコア"),
+    ] {
+        md.push_str(&format!("\n# {heading}\n\n"));
+        for n in notes_of(group) {
+            md.push_str(&format!("- {}\n", link(n)));
+        }
+    }
+    md.push_str("\n# 設計判断(ADR)\n\n");
+    for a in in_dir("adr/")
+        .into_iter()
+        .filter(|p| !p.ends_with("template.md"))
+    {
+        md.push_str(&format!("- {}\n", link(a)));
+    }
+    md.push_str("\n# 自動生成の一覧\n\n");
+    for g in in_dir("generated/") {
+        md.push_str(&format!("- {}\n", link(g)));
     }
     md
 }
