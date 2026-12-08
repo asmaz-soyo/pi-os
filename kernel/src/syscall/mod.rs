@@ -95,6 +95,7 @@ pub mod nr {
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const PTRACE: u64 = 117;
     pub const SCHED_SETPARAM: u64 = 118;
     pub const SCHED_GETPARAM: u64 = 121;
     pub const SIGALTSTACK: u64 = 132;
@@ -389,6 +390,7 @@ table! {
     nr::CLOCK_GETRES, "clock_getres", 2 => |p, a| result(misc::clock_getres(p, a[0], a[1]));
     nr::CLOCK_NANOSLEEP, "clock_nanosleep", 4
         => |p, a| result(time::clock_nanosleep(p, a[0], a[1], a[2]));
+    nr::PTRACE, "ptrace", 4 => |p, a| result(proc::ptrace(p, a[0], a[1], a[2], a[3]));
     nr::SCHED_SETPARAM, "sched_setparam", 2 => |p, a| result(misc::sched_setparam(p, a[0], a[1]));
     nr::SCHED_SETSCHEDULER, "sched_setscheduler", 3
         => |p, a| result(misc::sched_setscheduler(p, a[0], a[1], a[2]));

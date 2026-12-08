@@ -443,6 +443,11 @@ impl ProcessTable {
         self.stops.lock().get(&tgid).is_some_and(|s| s.stopped)
     }
 
+    /// 子が ptrace で止まった:wait4 で待っている親を起こし、SIGCHLD を送る
+    pub fn child_changed(&self, tid: Pid) {
+        self.notify_parent(self.group_of(tid).unwrap_or(tid));
+    }
+
     /// 子の様子が変わった(止まった・続いた):wait4 で待っている親を起こし、SIGCHLD を送る
     fn notify_parent(&self, tgid: Pid) {
         CHILD_WQ.wake_all();
@@ -841,6 +846,7 @@ impl ProcessTable {
         let tgid_of = self.info.lock().get(&pid).map_or(pid, |i| i.tgid);
         self.add_thread_time(tgid_of, crate::sched::cpu_time(pid));
         let info = self.info.lock().remove(&pid);
+        crate::ptrace::forget(pid);
         self.signals.lock().remove(&pid);
         self.masks.lock().remove(&pid);
         self.details.lock().retain(|&(t, _), _| t != pid);
@@ -953,6 +959,10 @@ impl ProcessTable {
                     return Ok(Some((child, report, (0, 0))));
                 }
             }
+        }
+        // ptrace で止まった子(WUNTRACED がなくても報告する)
+        if let Some((child, sig)) = crate::ptrace::take_report(ppid, pid) {
+            return Ok(Some((child, ExitStatus::Stopped(sig as i32), (0, 0))));
         }
         let found = {
             let mut zombies = self.zombies.lock();

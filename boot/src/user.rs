@@ -18,6 +18,7 @@ use kernel::fs::initramfs::Initramfs;
 use kernel::fs::vfs::{File, FileSystem, Vfs};
 use kernel::mm::user::UserMemory;
 use kernel::process::{ExitStatus, PROCESSES, Process};
+use kernel::ptrace::Why;
 use kernel::signal::{Disposition, SigAction};
 use kernel::syscall::Action;
 
@@ -216,11 +217,35 @@ fn start_child(
     Ok(pid as u64)
 }
 
+/// ptrace に見せるレジスタ(x0〜x30、sp、pc、pstate)
+fn regs_of(frame: &TrapFrame) -> kernel::ptrace::Regs {
+    let mut r = [0u64; 34];
+    r[..31].copy_from_slice(&frame.x);
+    r[31] = frame.sp_el0;
+    r[32] = frame.elr;
+    r[33] = frame.spsr;
+    r
+}
+
+/// 止まっている間に見張る側が読むメモリ(同じアドレス空間を指すもう 1 つの口)
+fn memory_of(pid: kernel::process::Pid) -> Option<kernel::mm::user::UserMemory> {
+    PROCESSES.with(pid, |p| p.mem.share())
+}
+
+/// PTRACE_SYSCALL で続けられていれば、ここ(システムコールの入口か出口)で止まる
+fn trace_stop(pid: kernel::process::Pid, frame: &TrapFrame, why: Why) {
+    if kernel::ptrace::stops_at_syscalls(pid) {
+        kernel::ptrace::stop(pid, why, regs_of(frame), memory_of(pid));
+    }
+}
+
 /// EL0 から来た同期例外(システムコールとフォールト)。
 pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
     match ExceptionClass::from_esr(frame.esr) {
         ExceptionClass::Svc64 => {
             let pid = kernel::sched::current();
+            // ptrace の PTRACE_SYSCALL:システムコールの入口で止まる
+            trace_stop(pid, frame, Why::Syscall);
             let x = &frame.x;
             let (nr, orig_x0) = (x[8], x[0]);
             // システムコールの間は、プロセスを表から取り出して使う(待っている間も表を使えるように)
@@ -233,7 +258,11 @@ pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
             }
             PROCESSES.put_back(pid, process);
             match action {
-                Action::Return(value) => frame.x[0] = value,
+                Action::Return(value) => {
+                    frame.x[0] = value;
+                    // 出口でも止まる(戻り値は x0 に入っている)
+                    trace_stop(pid, frame, Why::Syscall);
+                }
                 Action::Exit(status) => finish(ExitStatus::Code(status)),
                 Action::SigReturn => sigreturn(pid, frame),
                 Action::ExitGroup(status) => {
@@ -270,6 +299,11 @@ pub(crate) fn user_synchronous(frame: &mut TrapFrame) {
                         spsr: 0,
                         ..TrapFrame::default()
                     };
+                    // 見張られていれば、新しいプログラムの最初の命令の前で SIGTRAP で止まる
+                    // (Linux と同じく、execve の出口の止まり方はなく、次はつぎのシステムコールの入口)
+                    if kernel::ptrace::is_traced(pid) {
+                        kernel::ptrace::stop(pid, Why::Exec, regs_of(frame), memory_of(pid));
+                    }
                 }
             }
         }

@@ -342,6 +342,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn ptrace_stops_a_child_at_each_syscall_and_reads_its_registers_and_memory() {
+            assert_eq!(boot::run_program("/bin/ptrace", &[b"ptrace"]), Ok(0));
+        }
+
+        #[test_case]
         fn inotify_reports_changes_in_a_directory() {
             assert_eq!(boot::run_program("/bin/inotify", &[b"inotify"]), Ok(0));
         }

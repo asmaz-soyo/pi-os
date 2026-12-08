@@ -340,3 +340,57 @@ pub fn pidfd_open(p: &mut Process, pid: u64, flags: u64) -> Result<u64, Errno> {
     p.fds.set_cloexec(fd as u64, true)?;
     Ok(fd as u64)
 }
+
+/// ptrace(request, pid, addr, data)。作ったのは strace に要る分だけ(`crate::ptrace` を見る)
+pub fn ptrace(p: &mut Process, request: u64, pid: u64, addr: u64, data: u64) -> Result<u64, Errno> {
+    use crate::ptrace;
+    const TRACEME: u64 = 0;
+    const PEEKTEXT: u64 = 1;
+    const PEEKDATA: u64 = 2;
+    const CONT: u64 = 7;
+    const KILL: u64 = 8;
+    const SYSCALL: u64 = 24;
+    const SETOPTIONS: u64 = 0x4200;
+    const GETREGSET: u64 = 0x4204;
+    const NT_PRSTATUS: u64 = 1;
+    let me = p.tgid;
+    let pid = pid as u32 as crate::process::Pid;
+    match request {
+        TRACEME => ptrace::traceme(p.pid, p.ppid)?,
+        // カーネルは、読んだ 8 バイトを data の指す所に書く(libc の ptrace() がそれを返す)
+        PEEKTEXT | PEEKDATA => {
+            let word = ptrace::peek(me, pid, addr)?;
+            p.mem.copy_to_user(VirtAddr(data), &word.to_le_bytes())?;
+        }
+        CONT | SYSCALL => {
+            ptrace::resume(me, pid, request == SYSCALL)?;
+            // data が 0 でなければ、そのシグナルを送ってから続ける
+            if data != 0 {
+                PROCESSES.send(pid, data as u32);
+            }
+        }
+        KILL => {
+            PROCESSES.send(pid, crate::signal::SIGKILL);
+            let _ = ptrace::resume(me, pid, false);
+        }
+        SETOPTIONS => ptrace::set_options(me, pid, data)?,
+        GETREGSET => {
+            if addr != NT_PRSTATUS {
+                return Err(Errno::EINVAL);
+            }
+            let regs = ptrace::regs(me, pid)?;
+            // data は iovec(置き場所と長さ)。書けた長さを iov_len に戻す
+            let mut iov = [0u8; 16];
+            p.mem.copy_from_user(VirtAddr(data), &mut iov)?;
+            let base = u64::from_le_bytes(iov[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov[8..].try_into().unwrap());
+            let bytes: Vec<u8> = regs.iter().flat_map(|r| r.to_le_bytes()).collect();
+            let n = (len as usize).min(bytes.len());
+            p.mem.copy_to_user(VirtAddr(base), &bytes[..n])?;
+            p.mem
+                .copy_to_user(VirtAddr(data + 8), &(n as u64).to_le_bytes())?;
+        }
+        _ => return Err(Errno::EIO),
+    }
+    Ok(0)
+}
