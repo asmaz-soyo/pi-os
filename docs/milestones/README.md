@@ -44,3 +44,4 @@
 | Node.js と OS 上の npm(フェーズ2の最終目標。そのための mremap、EL0 のキャッシュ操作、Linux と同じ初めのスタック、/usr/bin/env、capget、sched_getparam、getgroups、getrusage、読みながら消せる getdents64) | 完了 | `p2-node` |
 | 観察と計測(フェーズ3-1):システムコールの表、CPU 時間(user/sys、子の分、`time`)、ページフォールトとディスクの数(`/proc/pios/counters`)、イベントトレース(`/proc/pios/trace`)。`npm install` の14分を分解し、ノンブロッキングの TCP の読み込みを直して16秒に | 完了 | `p3-observe` |
 | マルチコア(フェーズ3-2):4コアの起動、コアごとのデータ(ロックの数、割り込みの深さ、タイマ、`/proc/interrupts` の列)、共有の実行待ちの列とコアごとのアイドルタスク、コア間割り込み。4 スレッドで 4.0 コアが同時に動く。見つかった競合(フォールトのやり直し、mmap の場所)を直した | 完了 | `p3-smp` |
+| QEMU でできることの残り(フェーズ3 の「並行してやること」ほか):共有のマップ、PROT_NONE、setuid とシグナルの権限、デバイスツリー、ジョブ制御と制御端末、pty、VFS とリンク層のトレースポイント、Cargo の feature、BSP とトレースポイントの表の自動生成、IPv6、clock_settime、GPIO のエッジ、mount / umount、reboot、GDB のスクリプト、ハードウェアの乱数、sched_setaffinity、POSIX タイマ、inotify、brk のロック、MSG_PEEK、ノンブロッキングの connect、ページキャッシュ、ELF のデマンドページング、mdBook(p3-11〜p3-44) | 完了(ICU は未:Node.js の作り直しが要る) | `p3-qemu` |

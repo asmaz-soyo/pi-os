@@ -162,7 +162,7 @@ restart = "on-failure"
 7. **実機のネットワーク**:USB ホスト(DWC OTG)と LAN9514。大きいので、6 の後で別に決める
 8. **実機の CI**:Pi 3B をシリアルでつないだランナー(ハードウェア・イン・ザ・ループ。下の CI の節の 5)
 
-並行してやること:学習ノートを mdBook の「自作 OS の教科書」にまとめる、フェーズ2の宿題(ICU、PROT_NONE、乱数)、3-1 で見えた宿題(ノンブロッキングの `connect`、ページキャッシュ、ELF のデマンドページング)。
+並行してやること:学習ノートを mdBook の「自作 OS の教科書」にまとめる、フェーズ2の宿題(ICU、PROT_NONE、乱数)、3-1 で見えた宿題(ノンブロッキングの `connect`、ページキャッシュ、ELF のデマンドページング)。**ICU 以外は完了**(タグ `p3-qemu`):mdBook(p3-44、`mdbook serve docs`)、PROT_NONE(p3-14)、乱数(p3-34:ChaCha20 と virtio-rng / BCM2835 の乱数)、ノンブロッキングの `connect`(p3-40)、ページキャッシュ(p3-41)、ELF のデマンドページング(p3-43。python3 の 2 回目からの起動が 1.12 秒 → 0.48 秒)。ICU は Node.js を ICU つきで作り直す(4 時間ほど)必要があり、残している。ほかに QEMU でできることとして、共有のマップ、setuid、デバイスツリー、ジョブ制御と pty、IPv6、mount、reboot、GDB のスクリプト、sched_setaffinity、POSIX タイマ、inotify、MSG_PEEK も足した(p3-13〜p3-39)。QEMU でできることはここまでで、次は 3(実機の第一歩。UART ブートローダは実機が要る)。
 
 ## 設計上の決定事項と後回し項目
 
@@ -226,7 +226,7 @@ docs/
 
 - **1ステップ=1コミット**:テスト、実装、ドキュメントを1コミットに収める。マイルストーンごとにgitタグ(`m1-uart` など)を打つ
 - **学習ノート**:「何をしたか」「なぜ必要か」「カーネル内で何が起きているか」を短く書く
-- **観察環境**:GDBスクリプト(起動処理を1命令ずつ追うなど)と `cargo xtask run --trace syscall` を初期から用意する
+- **観察環境**:GDBスクリプト(起動処理を1命令ずつ追うなど)と `cargo xtask run --trace syscall` を初期から用意する。**完了**:`cargo xtask gdb boot | syscall`(`tools/gdb/`、p3-33)、`/proc/pios/syscalls`・`counters`・`trace`(p3-01〜p3-05、p3-23)
 
 ### 1ステップの流れ(Claude Codeと進める場合)
 
