@@ -77,6 +77,10 @@ pub trait Socket: File {
     fn recv_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
         Ok((self.read_with(0, buf, nonblock)?, Vec::new()))
     }
+    /// 受け取るが、データを消さない(recvfrom の MSG_PEEK。次の受け取りで同じものが読める)
+    fn peek_from(&self, _buf: &mut [u8], _nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
     /// 名前を付ける(bind)
     fn bind(&self, ns: &mut dyn Namespace, addr: &[u8]) -> Result<(), Errno>;
     /// 待ち受けを始める(listen)。`backlog` は accept 待ちの数の上限

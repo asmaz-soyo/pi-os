@@ -207,6 +207,8 @@ pub fn shutdown(p: &mut Process, fd: u64, how: u64) -> Result<u64, Errno> {
 
 /// 送り受けのフラグ:このときだけ待たない
 const MSG_DONTWAIT: u64 = 0x40;
+/// 読んでも消さない
+const MSG_PEEK: u64 = 2;
 /// 1 回の sendto / recvfrom で扱う最大の大きさ(カーネルの中に一度に置く量)
 const IO_MAX: u64 = 1 << 20;
 
@@ -244,10 +246,25 @@ pub fn recvfrom(
 ) -> Result<u64, Errno> {
     let (f, nonblock) = socket_of(p, fd)?;
     let mut data = alloc::vec![0u8; len.min(IO_MAX) as usize];
-    let (n, from) = sock(&f).recv_from(&mut data, nonblock || flags & MSG_DONTWAIT != 0)?;
+    let (n, from) = receive(&f, &mut data, nonblock, flags)?;
     p.mem.copy_to_user(VirtAddr(buf), &data[..n])?;
     write_addr(p, addr, alen, &from)?;
     Ok(n as u64)
+}
+
+/// 受け取る。MSG_DONTWAIT なら待たず、MSG_PEEK なら消さない
+fn receive(
+    f: &OpenFile,
+    data: &mut [u8],
+    nonblock: bool,
+    flags: u64,
+) -> Result<(usize, Vec<u8>), Errno> {
+    let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+    if flags & MSG_PEEK != 0 {
+        sock(f).peek_from(data, nonblock)
+    } else {
+        sock(f).recv_from(data, nonblock)
+    }
 }
 
 /// ユーザーの struct msghdr(aarch64 では 56 バイト)のうち、使うところ
@@ -308,7 +325,7 @@ pub fn recvmsg(p: &mut Process, fd: u64, msg: u64, flags: u64) -> Result<u64, Er
     let iovs = super::fs::iovecs(p, m.iov, m.iovlen)?;
     let room = iovs.iter().map(|(_, len)| *len).sum::<u64>().min(IO_MAX);
     let mut data = alloc::vec![0u8; room as usize];
-    let (n, from) = sock(&f).recv_from(&mut data, nonblock || flags & MSG_DONTWAIT != 0)?;
+    let (n, from) = receive(&f, &mut data, nonblock, flags)?;
     let mut done = 0;
     for (base, len) in iovs {
         let k = (len as usize).min(n - done);

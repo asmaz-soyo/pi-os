@@ -505,11 +505,21 @@ impl Net {
 
     /// 読む。読むものがまだなければ None
     fn t_recv(&mut self, t: T, buf: &mut [u8]) -> Option<Result<usize, Errno>> {
+        self.t_receive(t, buf, false)
+    }
+
+    /// 読む(`peek` なら受け取りのバッファに残す:MSG_PEEK)
+    fn t_receive(&mut self, t: T, buf: &mut [u8], peek: bool) -> Option<Result<usize, Errno>> {
         match t {
             T::Smol(h) => {
                 let s = self.tcp(h);
                 if s.can_recv() {
-                    return Some(s.recv_slice(buf).map_err(|_| Errno::ECONNRESET));
+                    let r = if peek {
+                        s.peek_slice(buf)
+                    } else {
+                        s.recv_slice(buf)
+                    };
+                    return Some(r.map_err(|_| Errno::ECONNRESET));
                 }
                 // 相手が FIN を送った(か、接続が終わった):終わり
                 (!s.may_recv()).then_some(Ok(0))
@@ -519,7 +529,7 @@ impl Net {
                     return Some(Ok(0));
                 };
                 if c.readable() > 0 {
-                    return Some(Ok(c.recv(buf)));
+                    return Some(Ok(if peek { c.peek(buf) } else { c.recv(buf) }));
                 }
                 if c.is_eof() || c.state == OwnState::Closed {
                     return Some(match c.error() {
@@ -831,6 +841,17 @@ impl Socket for InetSocket {
 
     fn options(&self) -> &Options {
         &self.options
+    }
+
+    fn peek_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        let (h, read_shut) = self.connection()?;
+        if read_shut || buf.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        Ok((
+            wait(nonblock, |net| net.t_receive(h, buf, true))?,
+            Vec::new(),
+        ))
     }
 
     fn bind(&self, _ns: &mut dyn Namespace, raw: &[u8]) -> Result<(), Errno> {
@@ -1299,6 +1320,21 @@ impl Socket for UdpSocket {
             let h = *handles.iter().find(|&&h| net.udp(h).can_recv())?;
             let (data, meta) = net.udp(h).recv().ok()?;
             // バッファより長いデータグラムは切る(残りは捨てる。Linux と同じ)
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            Some(Ok((n, self.family.to_bytes(meta.endpoint))))
+        })
+    }
+
+    fn peek_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        let handles = {
+            let mut state = self.state.lock();
+            with(|net| state.ensure_open(net))?;
+            state.handles.clone()
+        };
+        wait(nonblock, |net| {
+            let h = *handles.iter().find(|&&h| net.udp(h).can_recv())?;
+            let (data, meta) = net.udp(h).peek().ok()?;
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             Some(Ok((n, self.family.to_bytes(meta.endpoint))))

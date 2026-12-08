@@ -114,3 +114,44 @@ fn unknown_families_and_types_are_rejected() {
         err(Errno::EPROTONOSUPPORT)
     );
 }
+
+const MSG_PEEK: u64 = 2;
+const MSG_DONTWAIT: u64 = 0x40;
+const SOCK_SEQPACKET: u64 = 5;
+
+/// recvfrom(fd, SCRATCH + 0x200, len, flags)
+fn recv(p: &mut crate::process::Process, fd: u64, len: u64, flags: u64) -> u64 {
+    call(p, nr::RECVFROM, [fd, SCRATCH + 0x200, len, flags, 0, 0])
+}
+
+#[test]
+fn msg_peek_reads_a_stream_without_taking_it() {
+    let (mut p, _) = process();
+    let (a, b) = pair(&mut p, SOCK_STREAM);
+    put(&mut p, SCRATCH + 0x100, b"hello");
+    assert_eq!(call(&mut p, nr::WRITE, [a, SCRATCH + 0x100, 5, 0, 0, 0]), 5);
+    assert_eq!(recv(&mut p, b, 3, MSG_PEEK), 3);
+    assert_eq!(get(&mut p, SCRATCH + 0x200, 3), b"hel");
+    assert_eq!(recv(&mut p, b, 16, MSG_PEEK), 5, "still all there");
+    assert_eq!(recv(&mut p, b, 16, 0), 5);
+    assert_eq!(get(&mut p, SCRATCH + 0x200, 5), b"hello");
+    assert_eq!(
+        recv(&mut p, b, 16, MSG_PEEK | MSG_DONTWAIT),
+        err(Errno::EAGAIN)
+    );
+}
+
+#[test]
+fn msg_peek_leaves_a_whole_message_in_a_seqpacket_socket() {
+    let (mut p, _) = process();
+    let (a, b) = pair(&mut p, SOCK_SEQPACKET);
+    put(&mut p, SCRATCH + 0x100, b"onetwo");
+    assert_eq!(call(&mut p, nr::WRITE, [a, SCRATCH + 0x100, 3, 0, 0, 0]), 3);
+    assert_eq!(call(&mut p, nr::WRITE, [a, SCRATCH + 0x103, 3, 0, 0, 0]), 3);
+    assert_eq!(recv(&mut p, b, 2, MSG_PEEK), 2, "cut to the buffer");
+    assert_eq!(recv(&mut p, b, 16, MSG_PEEK), 3);
+    assert_eq!(get(&mut p, SCRATCH + 0x200, 3), b"one");
+    assert_eq!(recv(&mut p, b, 16, 0), 3);
+    assert_eq!(recv(&mut p, b, 16, 0), 3);
+    assert_eq!(get(&mut p, SCRATCH + 0x200, 3), b"two");
+}

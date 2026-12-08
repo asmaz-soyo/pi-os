@@ -186,10 +186,15 @@ impl Stream {
     }
 
     fn read(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        self.receive(buf, nonblock, false)
+    }
+
+    /// 読む(`peek` なら消さない)
+    fn receive(&self, buf: &mut [u8], nonblock: bool, peek: bool) -> Result<usize, Errno> {
         // 読み終わるまで待つことがあるので、ロックの外で読む
         let rx = self.rx.lock().clone();
         match rx {
-            Some(rx) => rx.read_with(0, buf, nonblock),
+            Some(rx) => rx.receive(buf, nonblock, peek),
             None => Ok(0), // 読む側を閉じた
         }
     }
@@ -297,6 +302,11 @@ impl Socket for UnixSocket {
 
     fn recv_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
         Ok((self.read_with(0, buf, nonblock)?, Vec::new()))
+    }
+
+    fn peek_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        let s = self.stream().map_err(|_| Errno::EINVAL)?;
+        Ok((s.receive(buf, nonblock, true)?, Vec::new()))
     }
 
     fn options(&self) -> &super::Options {
@@ -511,12 +521,21 @@ impl Packets {
 
     /// 1 つ読む。入りきらない分は捨てる(Linux と同じ)。書く側が閉じて空なら 0
     fn recv(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        self.receive(buf, nonblock, false)
+    }
+
+    /// 先頭のメッセージを受け取る(`peek` なら列に残す)
+    fn receive(&self, buf: &mut [u8], nonblock: bool, peek: bool) -> Result<usize, Errno> {
         let mut take = || {
             let mut s = self.state.lock();
-            if let Some(m) = s.msgs.pop_front() {
-                s.bytes -= m.len();
+            if let Some(m) = s.msgs.front() {
                 let n = m.len().min(buf.len());
                 buf[..n].copy_from_slice(&m[..n]);
+                if !peek {
+                    let len = m.len();
+                    s.msgs.pop_front();
+                    s.bytes -= len;
+                }
                 return Some(n);
             }
             (!s.writer).then_some(0)
@@ -623,6 +642,10 @@ impl Socket for SeqPacket {
 
     fn recv_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
         Ok((self.rx.recv(buf, nonblock)?, Vec::new()))
+    }
+
+    fn peek_from(&self, buf: &mut [u8], nonblock: bool) -> Result<(usize, Vec<u8>), Errno> {
+        Ok((self.rx.receive(buf, nonblock, true)?, Vec::new()))
     }
 
     // socketpair でつながった 1 組:名前を付けたり、つなぎ直したりはしない

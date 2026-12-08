@@ -324,6 +324,16 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn msg_peek_works_on_both_tcps_udp_and_unix_sockets() {
+            assert_eq!(boot::run_program("/bin/peek", &[b"peek"]), Ok(0));
+            // 自作の TCP でも(切り替えて同じプログラムを動かし、戻す)
+            let script = b"echo own > /proc/sys/net/pios/tcp; /bin/peek; r=$?;
+                echo smoltcp > /proc/sys/net/pios/tcp; exit $r";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn inotify_reports_changes_in_a_directory() {
             assert_eq!(boot::run_program("/bin/inotify", &[b"inotify"]), Ok(0));
         }

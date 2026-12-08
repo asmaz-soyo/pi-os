@@ -129,6 +129,23 @@ impl File for ReadEnd {
     }
 
     fn read_with(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        self.receive(buf, nonblock, false)
+    }
+
+    fn poll_readable(&self) -> bool {
+        let s = self.0.state.lock();
+        !s.buf.is_empty() || s.writers == 0
+    }
+
+    /// 読む側には書けない
+    fn poll_writable(&self) -> bool {
+        false
+    }
+}
+
+impl ReadEnd {
+    /// 読む。`peek` なら写すだけで、パイプから消さない(AF_UNIX の MSG_PEEK)
+    pub fn receive(&self, buf: &mut [u8], nonblock: bool, peek: bool) -> Result<usize, Errno> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -136,8 +153,11 @@ impl File for ReadEnd {
             let mut s = self.0.state.lock();
             if !s.buf.is_empty() {
                 let n = buf.len().min(s.buf.len());
-                for (dst, src) in buf.iter_mut().zip(s.buf.drain(..n)) {
-                    *dst = src;
+                for (dst, src) in buf.iter_mut().zip(s.buf.iter()) {
+                    *dst = *src;
+                }
+                if !peek {
+                    s.buf.drain(..n);
                 }
                 return Some(n);
             }
@@ -153,16 +173,6 @@ impl File for ReadEnd {
         // 空きができた:いっぱいで待っている書く側を起こす
         self.0.wq.wake_all();
         n
-    }
-
-    fn poll_readable(&self) -> bool {
-        let s = self.0.state.lock();
-        !s.buf.is_empty() || s.writers == 0
-    }
-
-    /// 読む側には書けない
-    fn poll_writable(&self) -> bool {
-        false
     }
 }
 

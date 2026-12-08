@@ -533,6 +533,15 @@ impl Conn {
         n
     }
 
+    /// 受け取ったデータを写すが、消さない(MSG_PEEK。ウィンドウも変わらない)
+    pub fn peek(&self, buf: &mut [u8]) -> usize {
+        let n = buf.len().min(self.recv_buf.len());
+        for (dst, src) in buf.iter_mut().zip(self.recv_buf.iter()) {
+            *dst = *src;
+        }
+        n
+    }
+
     /// 読めるデータの量
     pub fn readable(&self) -> usize {
         self.recv_buf.len()
