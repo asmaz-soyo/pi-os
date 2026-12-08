@@ -264,6 +264,21 @@ impl Drop for OpenFile {
         if let Some(key) = self.flock.get_mut().take() {
             crate::fs::flock::unlock(key, self as *const Self as usize);
         }
+        // inotify:最後に閉じられた(書けるように開いていたかで、CLOSE_WRITE か CLOSE_NOWRITE)
+        if crate::fs::inotify::active()
+            && let Some(path) = &self.path
+        {
+            use crate::fs::inotify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_ISDIR};
+            let mut mask = if self.flags & O_ACCMODE != O_RDONLY {
+                IN_CLOSE_WRITE
+            } else {
+                IN_CLOSE_NOWRITE
+            };
+            if self.file.stat().kind == FileKind::Directory {
+                mask |= IN_ISDIR;
+            }
+            crate::fs::inotify::event(path, mask);
+        }
     }
 }
 
@@ -990,7 +1005,12 @@ impl Vfs {
         let path = self.resolve_path(path, true)?;
         let (fs, inner) = self.resolve(&path)?;
         self.forget(&path);
-        fs.create(inner, mode)
+        let new = crate::fs::inotify::active() && fs.lookup(inner).is_err();
+        let file = fs.create(inner, mode)?;
+        if new {
+            crate::fs::inotify::event(&path, crate::fs::inotify::IN_CREATE);
+        }
+        Ok(file)
     }
 
     pub fn mkdir(&self, path: &str, mode: u32) -> Result<(), Errno> {
@@ -1001,7 +1021,10 @@ impl Vfs {
             return Err(Errno::EEXIST);
         }
         self.forget(&path);
-        fs.mkdir(inner, mode)
+        fs.mkdir(inner, mode)?;
+        use crate::fs::inotify::{IN_CREATE, IN_ISDIR};
+        crate::fs::inotify::event(&path, IN_CREATE | IN_ISDIR);
+        Ok(())
     }
 
     /// 消す(最後がリンクなら、リンクそのものを消す)
@@ -1010,7 +1033,15 @@ impl Vfs {
         let (fs, inner) = self.resolve(&path)?;
         let r = fs.unlink(inner, dir);
         self.forget(&path);
-        r
+        r?;
+        use crate::fs::inotify::{IN_ATTRIB, IN_DELETE, IN_DELETE_SELF, IN_ISDIR};
+        if !dir {
+            // ファイルはリンク数が減る(自身に IN_ATTRIB)
+            crate::fs::inotify::event_self(&path, IN_ATTRIB);
+        }
+        let isdir = if dir { IN_ISDIR } else { 0 };
+        crate::fs::inotify::event(&path, IN_DELETE | IN_DELETE_SELF | isdir);
+        Ok(())
     }
 
     /// 名前付きパイプなどを作る
@@ -1021,7 +1052,9 @@ impl Vfs {
             return Err(Errno::EEXIST);
         }
         self.forget(&path);
-        fs.mknod(inner, kind, mode)
+        fs.mknod(inner, kind, mode)?;
+        crate::fs::inotify::event(&path, crate::fs::inotify::IN_CREATE);
+        Ok(())
     }
 
     /// `path` に `target` を指すシンボリックリンクを作る
@@ -1032,7 +1065,9 @@ impl Vfs {
             return Err(Errno::EEXIST);
         }
         self.forget(&path);
-        fs.symlink(inner, target)
+        fs.symlink(inner, target)?;
+        crate::fs::inotify::event(&path, crate::fs::inotify::IN_CREATE);
+        Ok(())
     }
 
     /// `new` を `old` のハードリンクにする。`follow` なら `old` が最後にリンクでも追う
@@ -1052,7 +1087,11 @@ impl Vfs {
             return Err(Errno::EEXIST);
         }
         self.forget(new);
-        old_fs.link(old_inner, new_inner)
+        old_fs.link(old_inner, new_inner)?;
+        // リンク数が増える(元のパスに IN_ATTRIB)、新しい名前は親に IN_CREATE
+        crate::fs::inotify::event_self(old, crate::fs::inotify::IN_ATTRIB);
+        crate::fs::inotify::event(new, crate::fs::inotify::IN_CREATE);
+        Ok(())
     }
 
     /// `old` を `new` に移す。`noreplace` なら、`new` があるときは `EEXIST`。
@@ -1062,7 +1101,7 @@ impl Vfs {
         let new = &self.resolve_path(new, false)?;
         let (old_fs, old_inner) = self.resolve(old)?;
         let (new_fs, new_inner) = self.resolve(new)?;
-        old_fs.lookup(old_inner)?;
+        let isdir = old_fs.lookup(old_inner)?.stat().kind == FileKind::Directory;
         // マウントポイントを動かすことも、ファイルシステムをまたぐこともできない
         if !Arc::ptr_eq(&old_fs, &new_fs) || old_inner == "/" || new_inner == "/" {
             return Err(Errno::EXDEV);
@@ -1080,7 +1119,9 @@ impl Vfs {
         let r = old_fs.rename(old_inner, new_inner);
         self.forget(old);
         self.forget(new);
-        r
+        r?;
+        crate::fs::inotify::rename(old, new, isdir);
+        Ok(())
     }
 
     /// ディレクトリの中身。マウントポイントもその名前の項目として見せる。

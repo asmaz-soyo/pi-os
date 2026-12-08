@@ -140,7 +140,14 @@ fn open_path(
         Some(opened) => opened?,
         None => file,
     };
-    let fd = p.fds.insert(OpenFile::with_path(file, flags, path))?;
+    // 覚えるパスは、リンクを解決したもの(inotify の見張りと同じ形)
+    let path = p.vfs.resolve_path(&path, true).unwrap_or(path);
+    let opened = OpenFile::with_path(file, flags, path);
+    if flags & O_TRUNC != 0 && st.kind == FileKind::Regular {
+        notify_file(&opened, crate::fs::inotify::IN_MODIFY);
+    }
+    notify_file(&opened, crate::fs::inotify::IN_OPEN);
+    let fd = p.fds.insert(opened)?;
     Ok(fd as u64)
 }
 
@@ -407,6 +414,7 @@ pub fn ftruncate(p: &mut Process, fd: u64, len: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     f.file.truncate(len)?;
+    notify_file(&f, crate::fs::inotify::IN_MODIFY);
     Ok(0)
 }
 
@@ -519,6 +527,9 @@ fn read_into(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64,
             break;
         }
     }
+    if done > 0 {
+        notify_file(f, crate::fs::inotify::IN_ACCESS);
+    }
     Ok(done)
 }
 
@@ -551,6 +562,9 @@ fn write_from(p: &mut Process, f: &OpenFile, buf: u64, count: u64) -> Result<u64
         if written < n {
             break;
         }
+    }
+    if done > 0 {
+        notify_file(f, crate::fs::inotify::IN_MODIFY);
     }
     Ok(done)
 }
@@ -899,6 +913,7 @@ pub fn ioctl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno>
     const FIONBIO: u64 = 0x5421;
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
+    const FIONREAD: u64 = 0x541b;
     match cmd {
         FIONBIO => {
             // 引数は int へのポインタ。0 でなければ非ブロッキングに(fcntl の O_NONBLOCK と同じ)
@@ -909,6 +924,16 @@ pub fn ioctl(p: &mut Process, fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno>
         }
         FIOCLEX | FIONCLEX => {
             p.fds.set_cloexec(fd, cmd == FIOCLEX)?;
+            return Ok(0);
+        }
+        FIONREAD
+            if let Some(i) = f
+                .file
+                .as_any()
+                .and_then(|a| a.downcast_ref::<crate::fs::inotify::Inotify>()) =>
+        {
+            let n = i.pending_bytes() as i32;
+            p.mem.copy_to_user(VirtAddr(arg), &n.to_le_bytes())?;
             return Ok(0);
         }
         _ => {}
@@ -1036,13 +1061,17 @@ pub fn fstatfs(p: &mut Process, fd: u64, buf: u64) -> Result<u64, Errno> {
 pub fn fchmodat(p: &mut Process, dirfd: u64, path: u64, mode: u64) -> Result<u64, Errno> {
     let path = path_arg(p, dirfd, path)?;
     let file = p.vfs.lookup(&path)?;
-    change_mode(p, &*file, mode)
+    change_mode(p, &*file, mode)?;
+    notify_path(p, &path, true, crate::fs::inotify::IN_ATTRIB);
+    Ok(0)
 }
 
 /// fchmod(fd, mode)
 pub fn fchmod(p: &mut Process, fd: u64, mode: u64) -> Result<u64, Errno> {
-    let file = p.fds.get(fd)?.file.clone();
-    change_mode(p, &*file, mode)
+    let f = p.fds.get(fd)?;
+    change_mode(p, &*f.file, mode)?;
+    notify_file(&f, crate::fs::inotify::IN_ATTRIB);
+    Ok(0)
 }
 
 /// fchownat(dirfd, path, uid, gid, flags)。AT_SYMLINK_NOFOLLOW ならリンクそのもの(lchown)
@@ -1056,18 +1085,23 @@ pub fn fchownat(
 ) -> Result<u64, Errno> {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     let path = path_arg(p, dirfd, path)?;
-    let file = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        p.vfs.lookup_nofollow(&path)?
-    } else {
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let file = if follow {
         p.vfs.lookup(&path)?
+    } else {
+        p.vfs.lookup_nofollow(&path)?
     };
-    change_owner(p, &*file, uid, gid)
+    change_owner(p, &*file, uid, gid)?;
+    notify_path(p, &path, follow, crate::fs::inotify::IN_ATTRIB);
+    Ok(0)
 }
 
 /// fchown(fd, uid, gid)
 pub fn fchown(p: &mut Process, fd: u64, uid: u64, gid: u64) -> Result<u64, Errno> {
-    let file = p.fds.get(fd)?.file.clone();
-    change_owner(p, &*file, uid, gid)
+    let f = p.fds.get(fd)?;
+    change_owner(p, &*f.file, uid, gid)?;
+    notify_file(&f, crate::fs::inotify::IN_ATTRIB);
+    Ok(0)
 }
 
 /// utimensat(dirfd, path, times, flags)。path が NULL なら dirfd のファイル(futimens)。
@@ -1083,15 +1117,19 @@ pub fn utimensat(
     const UTIME_NOW: u64 = 0x3fff_ffff;
     const UTIME_OMIT: u64 = 0x3fff_fffe;
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-    let file = if path == 0 {
-        p.fds.get(dirfd)?.file.clone()
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    // inotify に知らせる先:(開いたファイル | パス)
+    let (file, target) = if path == 0 {
+        let f = p.fds.get(dirfd)?;
+        (f.file.clone(), Err(f))
     } else {
         let path = path_arg(p, dirfd, path)?;
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
-            p.vfs.lookup_nofollow(&path)?
-        } else {
+        let file = if follow {
             p.vfs.lookup(&path)?
-        }
+        } else {
+            p.vfs.lookup_nofollow(&path)?
+        };
+        (file, Ok(path))
     };
     let now = vfs::Timespec::now();
     let mut set = [Some(now), Some(now)];
@@ -1125,6 +1163,10 @@ pub fn utimensat(
         p.cred.check(&st, Access::WRITE)?;
     }
     file.set_times(set[0], set[1])?;
+    match target {
+        Ok(path) => notify_path(p, &path, follow, crate::fs::inotify::IN_ATTRIB),
+        Err(f) => notify_file(&f, crate::fs::inotify::IN_ATTRIB),
+    }
     Ok(0)
 }
 
@@ -1523,4 +1565,98 @@ pub fn memfd_create(p: &mut Process, name: u64, flags: u64) -> Result<u64, Errno
         p.fds.set_cloexec(fd as u64, true)?;
     }
     Ok(fd as u64)
+}
+
+/// inotify_init1(flags):IN_NONBLOCK と IN_CLOEXEC(O_NONBLOCK、O_CLOEXEC と同じ値)
+pub fn inotify_init1(p: &mut Process, flags: u64) -> Result<u64, Errno> {
+    const IN_NONBLOCK: u64 = 0o4000;
+    if flags & !(IN_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let status = crate::fs::vfs::O_RDONLY | (flags & IN_NONBLOCK) as u32;
+    let fd = p
+        .fds
+        .insert(OpenFile::new(crate::fs::inotify::Inotify::new(), status))?;
+    if flags & O_CLOEXEC != 0 {
+        p.fds.set_cloexec(fd as u64, true)?;
+    }
+    Ok(fd as u64)
+}
+
+fn inotify_of(p: &Process, fd: u64) -> Result<Arc<OpenFile>, Errno> {
+    let f = p.fds.get(fd)?;
+    if f.file
+        .as_any()
+        .is_some_and(|a| a.is::<crate::fs::inotify::Inotify>())
+    {
+        Ok(f)
+    } else {
+        Err(Errno::EINVAL)
+    }
+}
+
+/// inotify_add_watch(fd, path, mask):見張りの番号を返す。読める(READ の権限がある)ものだけ。
+/// IN_DONT_FOLLOW なら最後のリンクを追わない、IN_ONLYDIR ならディレクトリだけ
+pub fn inotify_add_watch(p: &mut Process, fd: u64, path: u64, mask: u64) -> Result<u64, Errno> {
+    use crate::fs::inotify::{IN_DONT_FOLLOW, IN_ONLYDIR, Inotify};
+    let f = inotify_of(p, fd)?;
+    let mask = mask as u32;
+    let path = path_arg(p, AT_FDCWD as u64, path)?;
+    let follow = mask & IN_DONT_FOLLOW == 0;
+    let file = if follow {
+        p.vfs.lookup(&path)?
+    } else {
+        p.vfs.lookup_nofollow(&path)?
+    };
+    let st = file.stat();
+    if mask & IN_ONLYDIR != 0 && st.kind != FileKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    p.cred.check(&st, Access::READ)?;
+    let resolved = p.vfs.resolve_path(&path, follow)?;
+    let i = f
+        .file
+        .as_any()
+        .and_then(|a| a.downcast_ref::<Inotify>())
+        .expect("checked above");
+    Ok(i.add_watch(&resolved, mask)? as u64)
+}
+
+/// inotify_rm_watch(fd, wd)
+pub fn inotify_rm_watch(p: &mut Process, fd: u64, wd: u64) -> Result<u64, Errno> {
+    let f = inotify_of(p, fd)?;
+    let i = f
+        .file
+        .as_any()
+        .and_then(|a| a.downcast_ref::<crate::fs::inotify::Inotify>())
+        .expect("checked above");
+    i.rm_watch(wd as i32)?;
+    Ok(0)
+}
+
+/// 開いたファイルに出来事 `mask` が起きた(パスを知っているものだけ。見張る人がいなければ何もしない)
+fn notify_file(f: &OpenFile, mask: u32) {
+    if crate::fs::inotify::active()
+        && let Some(path) = &f.path
+    {
+        crate::fs::inotify::event(path, mask | dir_bit(&*f.file));
+    }
+}
+
+/// パス `path` のものに出来事 `mask` が起きた
+fn notify_path(p: &Process, path: &str, follow: bool, mask: u32) {
+    if crate::fs::inotify::active()
+        && let Ok(resolved) = p.vfs.resolve_path(path, follow)
+    {
+        let isdir = p.vfs.lookup_nofollow(&resolved).map_or(0, |f| dir_bit(&*f));
+        crate::fs::inotify::event(&resolved, mask | isdir);
+    }
+}
+
+fn dir_bit(f: &dyn vfs::File) -> u32 {
+    if f.stat().kind == FileKind::Directory {
+        crate::fs::inotify::IN_ISDIR
+    } else {
+        0
+    }
 }

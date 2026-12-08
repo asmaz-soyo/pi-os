@@ -324,6 +324,11 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn inotify_reports_changes_in_a_directory() {
+            assert_eq!(boot::run_program("/bin/inotify", &[b"inotify"]), Ok(0));
+        }
+
+        #[test_case]
         fn posix_timers_signal_threads_and_count_overruns() {
             assert_eq!(boot::run_program("/bin/posixtimer", &[b"posixtimer"]), Ok(0));
         }

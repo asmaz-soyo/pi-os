@@ -13,6 +13,9 @@
 | 23 | `dup` | 1 |
 | 24 | `dup3` | 3 |
 | 25 | `fcntl` | 3 |
+| 26 | `inotify_init1` | 1 |
+| 27 | `inotify_add_watch` | 3 |
+| 28 | `inotify_rm_watch` | 2 |
 | 29 | `ioctl` | 3 |
 | 32 | `flock` | 2 |
 | 33 | `mknodat` | 4 |
@@ -160,4 +163,4 @@
 | 434 | `pidfd_open` | 2 |
 | 437 | `openat2` | 4 |
 
-合計 154 個
+合計 157 個

@@ -31,6 +31,9 @@ pub mod nr {
     pub const FLOCK: u64 = 32;
     pub const DUP3: u64 = 24;
     pub const EVENTFD2: u64 = 19;
+    pub const INOTIFY_INIT1: u64 = 26;
+    pub const INOTIFY_ADD_WATCH: u64 = 27;
+    pub const INOTIFY_RM_WATCH: u64 = 28;
     pub const PIPE2: u64 = 59;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
@@ -310,6 +313,10 @@ table! {
     nr::DUP, "dup", 1 => |p, a| result(fs::dup(p, a[0]));
     nr::DUP3, "dup3", 3 => |p, a| result(fs::dup3(p, a[0], a[1], a[2]));
     nr::FCNTL, "fcntl", 3 => |p, a| result(fs::fcntl(p, a[0], a[1], a[2]));
+    nr::INOTIFY_INIT1, "inotify_init1", 1 => |p, a| result(fs::inotify_init1(p, a[0]));
+    nr::INOTIFY_ADD_WATCH, "inotify_add_watch", 3
+        => |p, a| result(fs::inotify_add_watch(p, a[0], a[1], a[2]));
+    nr::INOTIFY_RM_WATCH, "inotify_rm_watch", 2 => |p, a| result(fs::inotify_rm_watch(p, a[0], a[1]));
     nr::IOCTL, "ioctl", 3 => |p, a| result(fs::ioctl(p, a[0], a[1], a[2]));
     nr::FLOCK, "flock", 2 => |p, a| result(fs::flock(p, a[0], a[1]));
     nr::MKNODAT, "mknodat", 4 => |p, a| result(fs::mknodat(p, a[0], a[1], a[2]));
@@ -586,6 +593,8 @@ mod tests_futex;
 mod tests_inet;
 #[cfg(all(test, feature = "net"))]
 mod tests_inet6;
+#[cfg(test)]
+mod tests_inotify;
 #[cfg(test)]
 mod tests_link;
 #[cfg(test)]

@@ -8,6 +8,7 @@ pub mod ext2;
 pub mod fat32;
 pub mod flock;
 pub mod initramfs;
+pub mod inotify;
 pub mod jbd;
 pub mod pages;
 pub mod pidfd;
