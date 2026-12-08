@@ -91,6 +91,15 @@ pub fn mmap(
         p.mem.map_lazy(VirtAddr(start), len, map_flags)?;
         return Ok(start);
     };
+    // private マップ:中身のページ(ページキャッシュ、tmpfs のページ)があれば、触ったページだけ
+    // そこから取り、書いたら写す(デマンドページング。書き換えてもファイルには戻らない)
+    if offset.is_multiple_of(PAGE_SIZE)
+        && let Some(obj) = f.file.private_pages()
+    {
+        p.mem
+            .map_private(VirtAddr(start), len, map_flags, obj, offset / PAGE_SIZE)?;
+        return Ok(start);
+    }
     p.mem.map_zeroed(VirtAddr(start), len, map_flags)?;
     {
         // private マップ:今の中身を写す(書き換えてもファイルには戻らない)

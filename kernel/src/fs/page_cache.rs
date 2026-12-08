@@ -105,39 +105,101 @@ impl PageCache {
         index: u64,
         fill: impl FnOnce(&mut [u8]) -> Result<(), Errno>,
     ) -> Result<PhysAddr, Errno> {
-        let key = (file, index);
-        if let Some(pa) = self.table.lock().touch(key) {
-            self.phys.add_ref(pa);
-            self.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(pa) = self.hit((file, index)) {
             return Ok(pa);
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
         let epoch = self.epoch.load(Ordering::Acquire);
-        let pa = match self.phys.alloc_frame() {
-            Some(pa) => pa,
-            None => {
-                // 物理メモリが足りない:キャッシュから 1 枚捨ててもう一度
-                self.evict(1);
-                self.phys.alloc_frame().ok_or(Errno::ENOMEM)?
-            }
-        };
+        let pa = self.take_frame()?;
         // SAFETY: 取ったばかりのフレーム。まだ誰も知らない
         let page = unsafe { core::slice::from_raw_parts_mut(self.ptr(pa), PAGE) };
         if let Err(e) = fill(page) {
             self.phys.release_frame(pa);
             return Err(e);
         }
+        Ok(self.install((file, index), pa, epoch))
+    }
+
+    /// `frame` と同じ。ただし、なければ `index` を含む `window` ページ分をまとめて読んで入れる
+    /// (先読み:ページフォールトのたびに 1 ページずつディスクに行かないように)。
+    /// `read(最初のページ番号, バッファ)` は読めたバイト数を返す。読めた所までのページだけ入れる
+    pub fn frame_around(
+        &self,
+        file: FileKey,
+        index: u64,
+        window: u64,
+        read: impl FnOnce(u64, &mut [u8]) -> Result<usize, Errno>,
+    ) -> Result<PhysAddr, Errno> {
+        if let Some(pa) = self.hit((file, index)) {
+            return Ok(pa);
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let first = index - index % window;
+        let mut buf = alloc::vec![0u8; window as usize * PAGE];
+        let n = read(first, &mut buf)?;
+        let mut wanted = None;
+        for (i, chunk) in buf.chunks(PAGE).enumerate() {
+            let page = first + i as u64;
+            let mine = page == index;
+            if !mine && (i * PAGE >= n || self.table.lock().pages.contains_key(&(file, page))) {
+                continue;
+            }
+            let pa = match self.take_frame() {
+                Ok(pa) => pa,
+                Err(_) if !mine => continue, // 先読みの分は、メモリがなければあきらめる
+                Err(e) => return Err(e),
+            };
+            // SAFETY: 取ったばかりのフレーム
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), self.ptr(pa), PAGE) };
+            let got = self.install((file, page), pa, epoch);
+            if mine {
+                wanted = Some(got);
+            } else {
+                self.phys.release_frame(got); // 先読みの分は、キャッシュの参照だけ残す
+            }
+        }
+        wanted.ok_or(Errno::EIO)
+    }
+
+    /// キャッシュにあれば、参照を 1 つ足して返す
+    fn hit(&self, key: Key) -> Option<PhysAddr> {
+        let pa = self.table.lock().touch(key);
+        match pa {
+            Some(pa) => {
+                self.phys.add_ref(pa);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        pa
+    }
+
+    /// 0 のフレームを 1 枚取る(物理メモリが足りなければ、キャッシュから 1 枚捨ててもう一度)
+    fn take_frame(&self) -> Result<PhysAddr, Errno> {
+        match self.phys.alloc_frame() {
+            Some(pa) => Ok(pa),
+            None => {
+                self.evict(1);
+                self.phys.alloc_frame().ok_or(Errno::ENOMEM)
+            }
+        }
+    }
+
+    /// 中身を入れたフレーム `pa` をキャッシュに入れ、呼んだ側の参照を 1 つ足して返す。
+    /// `epoch` は読み始めたときの書き込みの数
+    fn install(&self, key: Key, pa: PhysAddr, epoch: u64) -> PhysAddr {
         let mut t = self.table.lock();
         if let Some(other) = t.touch(key) {
             // 読んでいる間に、ほかのコアが入れた:そちらを使う
             drop(t);
             self.phys.release_frame(pa);
             self.phys.add_ref(other);
-            return Ok(other);
+            return other;
         }
         if self.epoch.load(Ordering::Acquire) != epoch {
             // 読んでいる間に書き込みがあった:入れずに、この 1 回だけ使う
-            return Ok(pa);
+            return pa;
         }
         t.tick += 1;
         let tick = t.tick;
@@ -148,7 +210,7 @@ impl PageCache {
         let over = t.pages.len().saturating_sub(self.max);
         drop(t);
         self.evict(over);
-        Ok(pa)
+        pa
     }
 
     /// 古いページから `n` 枚まで捨て、捨てた数を返す(マップされているページは飛ばす)。
@@ -364,6 +426,34 @@ mod tests {
         phys.release_frame(mapped);
         cache.forget_fs(1);
         assert_eq!(phys.live_frames(), 0, "every frame went back");
+    }
+
+    #[test]
+    fn a_fault_reads_the_pages_around_it_at_once() {
+        let phys = FakePhys::leak();
+        let cache = PageCache::new(phys, 64);
+        let reads = core::cell::Cell::new(0);
+        // ファイルは 6 ページと少し。ページ 5 に触ると、4〜7 をまとめて読む(7 はファイルの外)
+        let read = |first: u64, buf: &mut [u8]| {
+            reads.set(reads.get() + 1);
+            for (i, page) in buf.chunks_mut(PAGE).enumerate() {
+                page.fill(first as u8 + i as u8);
+            }
+            Ok(((6 - first) as usize) * PAGE + 10)
+        };
+        let pa = cache.frame_around((1, 1), 5, 4, read).unwrap();
+        assert_eq!(unsafe { *cache.ptr(pa) }, 5);
+        phys.release_frame(pa);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(cache.stats().0, 3, "pages 4, 5 and 6, not 7");
+        // となりは、もうキャッシュにある
+        let mut b = [0u8; 1];
+        cache
+            .read((1, 1), 4 * PAGE as u64, &mut b, |_, _| panic!("cached"))
+            .unwrap();
+        assert_eq!(b, [4]);
+        cache.forget_fs(1);
+        assert_eq!(phys.live_frames(), 0);
     }
 
     #[test]

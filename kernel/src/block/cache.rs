@@ -205,6 +205,25 @@ impl BlockDevice for CachedDevice {
         Ok(())
     }
 
+    /// 続いたセクタをまとめて読む(ページキャッシュに入れるファイルの中身など)。1 回の要求で
+    /// ディスクから読み、キャッシュには入れない(大きな読み込みでメタデータを押し出さないように)。
+    /// キャッシュにあるセクタ(書いたばかりで、まだディスクにないかもしれない)は、そちらを返す
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        let n = (buf.len() / BLOCK_SIZE) as u64;
+        if n <= 1 {
+            for (i, block) in buf.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+                self.read_block(lba + i as u64, block)?;
+            }
+            return Ok(());
+        }
+        self.inner.read_blocks(lba, buf)?;
+        for (l, e) in self.entries.range(lba..lba + n) {
+            let at = ((l - lba) as usize) * BLOCK_SIZE;
+            buf[at..at + BLOCK_SIZE].copy_from_slice(&*e.data);
+        }
+        Ok(())
+    }
+
     fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
         if !self.write_back {
             self.inner.write_block(lba, buf)?;
@@ -426,6 +445,26 @@ mod tests {
             CachedDevice::new(Box::new(Counting(disk, reads.clone())), capacity),
             reads,
         )
+    }
+
+    #[test]
+    fn a_long_read_goes_around_the_cache_in_one_request() {
+        // ページキャッシュに入れるファイルの中身:1 回の要求で読み、キャッシュには入れない
+        // (メタデータを押し出さないように)。キャッシュにある新しい中身は、そちらを返す
+        let (mut dev, reads) = cached(64);
+        let mut one = [0u8; BLOCK_SIZE];
+        dev.read_block(12, &mut one).unwrap(); // 12〜43 が入る
+        dev.write_block(12, &[99; BLOCK_SIZE]).unwrap();
+        let before = reads.load(Ordering::Relaxed);
+        let mut buf = alloc::vec![0u8; 16 * BLOCK_SIZE];
+        dev.read_blocks(4, &mut buf).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed) - before, 1, "one request");
+        assert_eq!(buf[0], 4);
+        assert_eq!(buf[8 * BLOCK_SIZE], 99, "the newer contents in the cache");
+        assert_eq!(buf[15 * BLOCK_SIZE], 19);
+        // 4〜11 はキャッシュに入っていない
+        dev.read_block(4, &mut one).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed) - before, 2);
     }
 
     #[test]

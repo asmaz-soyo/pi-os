@@ -93,6 +93,11 @@ pub trait Image {
     fn size(&self) -> u64;
     /// `offset` から `buf` に読み、読めたバイト数を返す(終わりなら 0)
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno>;
+    /// 中身のページ(ページキャッシュなど)。あれば、セグメントを触ったときに読む
+    /// (デマンドページング)。なければ、読み込むときに全部写す
+    fn pages(&self) -> Option<alloc::sync::Arc<dyn crate::mm::shared::SharedPages>> {
+        None
+    }
 }
 
 impl Image for [u8] {
@@ -113,6 +118,9 @@ impl Image for dyn crate::fs::vfs::File {
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         self.read(offset, buf)
+    }
+    fn pages(&self) -> Option<alloc::sync::Arc<dyn crate::mm::shared::SharedPages>> {
+        self.private_pages()
     }
 }
 
@@ -167,14 +175,25 @@ pub fn interpreter(image: &(impl Image + ?Sized)) -> Result<Option<String>, Errn
     Ok(Some(String::from(path)))
 }
 
-/// セグメントを `bias` だけずらして読み込み、データの終わり(ページ境界)を返す
+/// セグメントを `bias` だけずらして読み込み、データの終わり(ページ境界)を返す。
+///
+/// 中身のページ(`Image::pages`)があれば、ページごとに次の 3 つに分ける(デマンドページング)。
+/// - ファイルの中身だけのページ:触ったときに、ファイルのページをそのまま(読み出し専用で)
+///   マップする。書けるセグメントなら、書いたときに写す
+/// - 端のページ(ファイルの中身の終わりと bss が同じページにある、2 つのセグメントが同じページを
+///   使う):今までどおり、読み込むときに写す。ファイルの続き(次のセグメントやセクションの表)が
+///   bss に見えてはいけないので
+/// - bss だけのページ:触ったときに 0 のページを用意する
 fn load_segments(
     mem: &mut UserMemory,
     image: &(impl Image + ?Sized),
     elf: &elf::Elf<'_>,
     bias: u64,
 ) -> Result<u64, Errno> {
-    let mut end = 0;
+    const PAGE: u64 = CHUNK as u64;
+    let pages = image.pages();
+    // セグメントごとの (vaddr, memsz)。ページの重なりを調べる
+    let mut ranges = Vec::new();
     for seg in elf.segments() {
         let vaddr = seg.vaddr.checked_add(bias).ok_or(Errno::ENOEXEC)?;
         if vaddr
@@ -183,21 +202,72 @@ fn load_segments(
         {
             return Err(Errno::ENOEXEC);
         }
+        ranges.push((
+            vaddr / PAGE * PAGE,
+            (vaddr + seg.memsz).div_ceil(PAGE) * PAGE,
+        ));
+    }
+    // ほかのセグメントと同じページか
+    let contested = |me: usize, page: u64| {
+        ranges
+            .iter()
+            .enumerate()
+            .any(|(i, &(s, e))| i != me && s <= page && page < e)
+    };
+    let mut end = 0;
+    for (i, seg) in elf.segments().enumerate() {
+        let vaddr = seg.vaddr + bias;
         // 1つのページを2つのセグメントが共有することがある。書き込める方の権限でまとめる
         let flags = if seg.flags.write {
             MapFlags::USER_RW
         } else {
             seg.flags
         };
-        mem.map_zeroed(VirtAddr(vaddr), seg.memsz, flags)?;
-        // 中身はファイルから 1 ページずつ写す
-        let mut chunk = [0u8; CHUNK];
-        let mut done = 0;
-        while done < seg.filesz {
-            let n = (seg.filesz - done).min(CHUNK as u64) as usize;
-            read_exact(image, seg.offset + done, &mut chunk[..n])?;
-            mem.load(VirtAddr(vaddr + done), &chunk[..n])?;
-            done += n as u64;
+        let (first, last) = ranges[i];
+        let file_end = vaddr + seg.filesz;
+        // ファイルのページとアドレスのページが揃っていれば、ファイルのページをそのまま使える
+        let paged = pages.as_ref().filter(|_| vaddr % PAGE == seg.offset % PAGE);
+        let mut page = first;
+        while page < last {
+            let whole_file_page = page + PAGE <= file_end;
+            let has_file = page < file_end;
+            if contested(i, page) || (has_file && (paged.is_none() || !whole_file_page)) {
+                // 端のページ:その場で写す
+                mem.map_zeroed(VirtAddr(page), PAGE, flags)?;
+                let (from, to) = (page.max(vaddr), (page + PAGE).min(file_end));
+                if from < to {
+                    let mut chunk = [0u8; CHUNK];
+                    let n = (to - from) as usize;
+                    read_exact(image, seg.offset + (from - vaddr), &mut chunk[..n])?;
+                    mem.load(VirtAddr(from), &chunk[..n])?;
+                }
+                page += PAGE;
+                continue;
+            }
+            // 同じ種類のページが続くところまでを 1 つの範囲にする
+            let mut run_end = page + PAGE;
+            while run_end < last
+                && !contested(i, run_end)
+                && (run_end + PAGE <= file_end) == has_file
+                && (run_end < file_end) == has_file
+            {
+                run_end += PAGE;
+            }
+            match paged {
+                Some(obj) if has_file => {
+                    // ファイルの何ページ目か(vaddr と offset はページの中で揃っている)
+                    let file_page = (seg.offset - (vaddr - page)) / PAGE;
+                    mem.map_private(
+                        VirtAddr(page),
+                        run_end - page,
+                        flags,
+                        obj.clone(),
+                        file_page,
+                    )?;
+                }
+                _ => mem.map_lazy(VirtAddr(page), run_end - page, flags)?,
+            }
+            page = run_end;
         }
         end = end.max(VirtAddr(vaddr + seg.memsz).align_up().0);
     }
@@ -551,6 +621,96 @@ mod tests {
         mem.copy_from_user(VirtAddr(0x40_0000 + 60000), &mut buf)
             .unwrap();
         assert_eq!(&buf[..], &data[60000..60016]);
+    }
+
+    /// ページキャッシュを通して中身のページを渡す実行ファイル(ext2 のファイルの代わり)
+    struct Paged {
+        bytes: std::vec::Vec<u8>,
+        cache: &'static crate::fs::page_cache::PageCache,
+        /// ディスクから読んだページの数
+        fills: alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    struct PagedFile(
+        alloc::sync::Arc<std::vec::Vec<u8>>,
+        &'static crate::fs::page_cache::PageCache,
+        alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    );
+
+    impl crate::mm::shared::SharedPages for PagedFile {
+        fn frame(&self, index: u64) -> Result<hal::addr::PhysAddr, Errno> {
+            self.1.frame((9, 9), index, |page| {
+                self.2.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let start = (index as usize * 4096).min(self.0.len());
+                let end = (start + 4096).min(self.0.len());
+                page[..end - start].copy_from_slice(&self.0[start..end]);
+                Ok(())
+            })
+        }
+    }
+
+    impl Image for Paged {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+            self.bytes.as_slice().read_at(offset, buf)
+        }
+        fn pages(&self) -> Option<alloc::sync::Arc<dyn crate::mm::shared::SharedPages>> {
+            Some(alloc::sync::Arc::new(PagedFile(
+                alloc::sync::Arc::new(self.bytes.clone()),
+                self.cache,
+                self.fills.clone(),
+            )))
+        }
+    }
+
+    #[test]
+    fn segments_are_paged_in_from_the_file_when_touched() {
+        use crate::exec::test_elf::build_paged;
+        let (mut mem, phys) = memory();
+        let code: std::vec::Vec<u8> = (0..3 * 4096u32).map(|i| (i % 241) as u8).collect();
+        let data: std::vec::Vec<u8> = (0..2 * 4096 + 100u32).map(|i| (i % 239) as u8).collect();
+        let image = Paged {
+            bytes: build_paged(&[
+                (PF_R | PF_X, 0x40_0000, &code, 3 * 4096),
+                (PF_R | PF_W, 0x50_0000, &data, 4 * 4096),
+            ]),
+            cache: std::boxed::Box::leak(std::boxed::Box::new(
+                crate::fs::page_cache::PageCache::new(phys, 64),
+            )),
+            fills: Default::default(),
+        };
+        let fills = || image.fills.load(core::sync::atomic::Ordering::Relaxed);
+        load(&mut mem, &image, &[b"prog"], &[], [0; 16]).unwrap();
+        assert_eq!(fills(), 0, "nothing is read until it is touched");
+        let mut buf = [0u8; 16];
+        mem.copy_from_user(VirtAddr(0x40_1000 + 5), &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..], &code[4096 + 5..4096 + 21]);
+        assert_eq!(fills(), 1, "only the touched page");
+        // コードは書けない
+        assert_eq!(
+            mem.copy_to_user(VirtAddr(0x40_0000), b"x"),
+            Err(Errno::EFAULT)
+        );
+        // データは書けるが、ファイル(キャッシュのページ)は変わらない
+        mem.copy_to_user(VirtAddr(0x50_0000), b"changed").unwrap();
+        let mut other = crate::mm::user::UserMemory::new(
+            std::boxed::Box::new(crate::mm::user::tests::FakeSpace::default()),
+            phys,
+        );
+        load(&mut other, &image, &[b"prog"], &[], [0; 16]).unwrap();
+        other.copy_from_user(VirtAddr(0x50_0000), &mut buf).unwrap();
+        assert_eq!(&buf[..], &data[..16]);
+        // ファイルの終わりのページ:データの後ろは 0(ファイルの続きは見えない)
+        mem.copy_from_user(VirtAddr(0x50_2000 + 90), &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..10], &data[2 * 4096 + 90..]);
+        assert_eq!(&buf[10..], &[0; 6]);
+        // bss は 0
+        mem.copy_from_user(VirtAddr(0x50_3000), &mut buf).unwrap();
+        assert_eq!(buf, [0; 16]);
     }
 
     const INTERP: &[u8] = b"/lib/ld-musl-aarch64.so.1\0";

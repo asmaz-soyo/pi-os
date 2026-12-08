@@ -221,6 +221,20 @@ impl UserMemory {
         self.inner.lock().map_shared(va, len, flags, obj, first)
     }
 
+    /// `va` から `len` バイトを、`obj` のページ `first` からの中身を写して使う範囲にする
+    /// (MAP_PRIVATE のファイル、ELF のセグメント。デマンドページング:触ったページだけ中身から
+    /// 取り、書いたページだけ写す)
+    pub fn map_private(
+        &mut self,
+        va: VirtAddr,
+        len: u64,
+        flags: MapFlags,
+        obj: Arc<dyn SharedPages>,
+        first: u64,
+    ) -> Result<(), Errno> {
+        self.inner.lock().map_private(va, len, flags, obj, first)
+    }
+
     /// `va` のページが共有のマップか(mremap は共有のマップを動かせない)
     pub fn is_shared(&self, va: VirtAddr) -> bool {
         self.inner.lock().areas.is_shared(va.align_down().0)
@@ -281,12 +295,16 @@ const NO_ACCESS: MapFlags = MapFlags {
 /// 共有のマップの中身と、範囲の先頭のページがその何ページ目か
 type Backing = Option<(Arc<dyn SharedPages>, u64)>;
 
-/// ページの範囲:終わり、権限(None なら予約しただけ:PROT_NONE)、共有のマップならその中身
+/// ページの範囲:終わり、権限(None なら予約しただけ:PROT_NONE)、中身(共有のマップ、
+/// またはファイルの private なマップ)
 #[derive(Clone)]
 struct Area {
     end: u64,
     flags: Option<MapFlags>,
     shared: Backing,
+    /// 中身を写して使う(MAP_PRIVATE のファイル、ELF のセグメント)。触ると中身のフレームを
+    /// 読み出し専用でマップし、書くと写す。false なら共有のマップ(みんなが同じフレームに書く)
+    private: bool,
 }
 
 /// ページの範囲の表:始まり → 範囲
@@ -315,8 +333,21 @@ impl Areas {
         Some((obj.clone(), first + (page - start) / PAGE_SIZE))
     }
 
+    /// 共有のマップか(private なファイルのマップは違う)
     fn is_shared(&self, page: u64) -> bool {
+        self.area(page)
+            .is_some_and(|(_, a)| a.shared.is_some() && !a.private)
+    }
+
+    /// 中身のある範囲か(共有でも private でも)。MADV_DONTNEED のあと、触り直すと中身から取る
+    fn is_backed(&self, page: u64) -> bool {
         self.area(page).is_some_and(|(_, a)| a.shared.is_some())
+    }
+
+    /// 中身を写して使う範囲か
+    fn is_private_backed(&self, page: u64) -> bool {
+        self.area(page)
+            .is_some_and(|(_, a)| a.shared.is_some() && a.private)
     }
 
     /// `start..end` を表から外す(またがる範囲は切る。切った後ろの方は、共有の中身の
@@ -354,9 +385,28 @@ impl Areas {
     }
 
     fn insert_backed(&mut self, start: u64, end: u64, flags: Option<MapFlags>, shared: Backing) {
+        self.insert_area(start, end, flags, shared, false);
+    }
+
+    fn insert_area(
+        &mut self,
+        start: u64,
+        end: u64,
+        flags: Option<MapFlags>,
+        shared: Backing,
+        private: bool,
+    ) {
         self.remove(start, end);
         if start < end {
-            self.0.insert(start, Area { end, flags, shared });
+            self.0.insert(
+                start,
+                Area {
+                    end,
+                    flags,
+                    shared,
+                    private,
+                },
+            );
         }
     }
 
@@ -369,18 +419,18 @@ impl Areas {
             .filter(|(_, a)| a.end > start)
             .map(|(s, a)| (*s, a.clone()))
             .collect();
-        let mut covered: Vec<(u64, u64, Backing)> = Vec::new();
+        let mut covered: Vec<(u64, u64, Backing, bool)> = Vec::new();
         for (s, a) in pieces {
             let (from, to) = (s.max(start), a.end.min(end));
             let shared = a
                 .shared
                 .map(|(obj, first)| (obj, first + (from - s) / PAGE_SIZE));
-            covered.push((from, to, shared));
+            covered.push((from, to, shared, a.private));
         }
         self.insert(start, end, flags);
-        for (from, to, shared) in covered {
+        for (from, to, shared, private) in covered {
             if shared.is_some() {
-                self.insert_backed(from, to, flags, shared);
+                self.insert_area(from, to, flags, shared, private);
             }
         }
     }
@@ -473,21 +523,47 @@ impl Space {
         Ok(())
     }
 
+    fn map_private(
+        &mut self,
+        va: VirtAddr,
+        len: u64,
+        flags: MapFlags,
+        obj: Arc<dyn SharedPages>,
+        first: u64,
+    ) -> Result<(), Errno> {
+        let (start, end) = (va.align_down().0, (va + len).align_up().0);
+        if end > USER_END || end < start {
+            return Err(Errno::EINVAL);
+        }
+        self.areas
+            .insert_area(start, end, Some(flags), Some((obj, first)), true);
+        Ok(())
+    }
+
     /// まだフレームのない、触ったら用意するページ `page` にフレームを用意してマップする。
-    /// 共有のマップなら中身からもらい、そうでなければ 0 のフレーム
+    /// 共有のマップなら中身からもらい、そうでなければ 0 のフレーム。
+    /// private な中身なら、中身のフレームを読み出し専用でマップし、書けるならコピーオンライトにする
     fn fault_in(&mut self, page: VirtAddr) -> Result<(), Errno> {
         let Some(Some(flags)) = self.areas.get(page.0) else {
             return Err(Errno::EFAULT);
         };
+        let private = self.areas.is_private_backed(page.0);
         let frame = match self.areas.shared(page.0) {
             Some((obj, index)) => obj.frame(index)?,
             None => self.phys.alloc_frame().ok_or(Errno::ENOMEM)?,
         };
-        if self.space.map_page(page, frame, flags).is_err() {
+        let mapped = MapFlags {
+            write: flags.write && !private,
+            ..flags
+        };
+        if self.space.map_page(page, frame, mapped).is_err() {
             self.phys.release_frame(frame);
             return Err(Errno::ENOMEM);
         }
         self.pages.insert(page.0);
+        if private && flags.write {
+            self.cow.insert(page.0);
+        }
         Ok(())
     }
 
@@ -501,7 +577,13 @@ impl Space {
             return self.permits(page, write);
         }
         match self.areas.get(page.0) {
-            Some(Some(flags)) if !write || flags.write => self.fault_in(page).is_ok(),
+            Some(Some(flags)) if !write || flags.write => {
+                if self.fault_in(page).is_err() {
+                    return false;
+                }
+                // private な中身に書いた:すぐ写す(もう一度フォールトさせない)
+                !(write && self.cow.contains(&page.0)) || self.make_private(page).is_ok()
+            }
             _ => false,
         }
     }
@@ -634,9 +716,10 @@ impl Space {
             self.pages.remove(&page);
             self.space.unmap_page(va);
             self.phys.release_frame(frame);
-            // 共有のマップは、このアドレス空間から外すだけ(触り直すと中身から同じフレーム)。
+            // 中身のある範囲は、このアドレス空間から外すだけ(触り直すと中身から取る。
+            // private なファイルのマップは、書いたものを捨ててファイルの中身に戻る)。
             // 触れなくしてあったページ(PROT_NONE)は、触れないまま
-            if !self.areas.is_shared(page) {
+            if !self.areas.is_backed(page) {
                 let logical = logical.user.then_some(logical);
                 self.areas.insert(page, page + PAGE_SIZE, logical);
             }
@@ -783,15 +866,16 @@ impl Space {
         if va.0 >= USER_END {
             return Err(Errno::EFAULT);
         }
-        if write && self.cow.contains(&va.align_down().0) {
-            // カーネルがユーザーの代わりに書く:コピーオンライトのページは先に写す
-            self.make_private(va.align_down())?;
-        }
         if !self.pages.contains(&va.align_down().0)
             && matches!(self.areas.get(va.align_down().0), Some(Some(_)))
         {
             // まだフレームのないページ:ユーザーが触ったときと同じく、ここで用意する
             self.fault_in(va.align_down())?;
+        }
+        if write && self.cow.contains(&va.align_down().0) {
+            // カーネルがユーザーの代わりに書く:コピーオンライトのページは先に写す
+            // (用意したばかりの、ファイルを写して使うページもここで写す)
+            self.make_private(va.align_down())?;
         }
         let (pa, flags) = self.space.translate(va).ok_or(Errno::EFAULT)?;
         if !flags.user || (write && !flags.write) {
@@ -1169,6 +1253,8 @@ pub(crate) mod tests {
     }
 
     const A: VirtAddr = VirtAddr(0x40_0000);
+    /// 2 つ目の場所(A から十分に離れたところ)
+    const B: VirtAddr = VirtAddr(0x80_0000);
 
     /// 書けるページ 2 枚と、読み出し専用のページ 1 枚(0x40_2000)を持つ親と、その fork
     fn forked() -> (UserMemory, UserMemory, &'static FakePhys) {
@@ -1518,6 +1604,86 @@ pub(crate) mod tests {
             .map_shared(A, PAGE_SIZE, MapFlags::USER_RW, obj, 4)
             .unwrap();
         assert_eq!(read(&mut other, A, 5), b"page4");
+    }
+
+    /// ファイルの代わり:中身を「ファイル」として書いた共有メモリと、それを書いたアドレス空間
+    fn private_file() -> (
+        Arc<crate::mm::shared::AnonShared>,
+        UserMemory,
+        &'static FakePhys,
+    ) {
+        let (mut writer, phys) = memory();
+        let obj = crate::mm::shared::AnonShared::new(phys);
+        writer
+            .map_shared(B, 3 * PAGE_SIZE, MapFlags::USER_RW, obj.clone(), 0)
+            .unwrap();
+        writer.copy_to_user(B, b"page0").unwrap();
+        writer.copy_to_user(B + PAGE_SIZE, b"page1").unwrap();
+        writer.copy_to_user(B + 2 * PAGE_SIZE, b"page2").unwrap();
+        (obj, writer, phys)
+    }
+
+    #[test]
+    fn a_private_file_mapping_reads_the_file_and_copies_on_write() {
+        // MAP_PRIVATE のファイルや ELF のセグメント:触ったときに中身のフレームをそのまま
+        // (読み出し専用で)マップし、書いたときに自分だけのページに写す
+        let (obj, mut writer, phys) = private_file();
+        let (mut mem, _) = (UserMemory::new(Box::new(FakeSpace::default()), phys), ());
+        mem.map_private(A, 2 * PAGE_SIZE, MapFlags::USER_RW, obj.clone(), 1)
+            .unwrap();
+        let before = phys.live_frames();
+        assert_eq!(read(&mut mem, A, 5), b"page1");
+        assert_eq!(read(&mut mem, A + PAGE_SIZE, 5), b"page2");
+        assert_eq!(
+            phys.live_frames(),
+            before,
+            "reading shares the file's frames"
+        );
+        assert!(!mem.is_shared(A), "mremap and fork treat it as private");
+        // 書くと写す。ファイルは変わらない
+        mem.copy_to_user(A, b"mine!").unwrap();
+        assert_eq!(read(&mut mem, A, 5), b"mine!");
+        assert_eq!(read(&mut writer, B + PAGE_SIZE, 5), b"page1");
+        // まだ書いていないページは、ファイルの変更が見える(Linux と同じ)。書いたページは見えない
+        writer.copy_to_user(B + 2 * PAGE_SIZE, b"PAGE2").unwrap();
+        writer.copy_to_user(B + PAGE_SIZE, b"PAGE1").unwrap();
+        assert_eq!(read(&mut mem, A + PAGE_SIZE, 5), b"PAGE2");
+        assert_eq!(read(&mut mem, A, 5), b"mine!");
+        // MADV_DONTNEED は、書いたものを捨ててファイルの中身に戻す
+        mem.discard(A, PAGE_SIZE).unwrap();
+        assert_eq!(read(&mut mem, A, 5), b"PAGE1");
+        drop(mem);
+        drop(writer);
+        drop(obj);
+        assert_eq!(phys.live_frames(), 0);
+    }
+
+    #[test]
+    fn a_read_only_private_mapping_cannot_be_written() {
+        let (obj, _writer, phys) = private_file();
+        let mut mem = UserMemory::new(Box::new(FakeSpace::default()), phys);
+        mem.map_private(A, PAGE_SIZE, MapFlags::USER_R, obj, 0)
+            .unwrap();
+        assert!(mem.page_fault(A, false));
+        assert!(!mem.write_fault(A), "text pages stay read-only");
+    }
+
+    #[test]
+    fn fork_and_mprotect_keep_a_private_file_mapping_private() {
+        let (obj, mut writer, phys) = private_file();
+        let mut parent = UserMemory::new(Box::new(FakeSpace::default()), phys);
+        parent
+            .map_private(A, 2 * PAGE_SIZE, MapFlags::USER_RW, obj, 0)
+            .unwrap();
+        assert_eq!(read(&mut parent, A, 5), b"page0");
+        let mut child = parent.fork(Box::new(FakeSpace::default())).unwrap();
+        child.copy_to_user(A, b"child").unwrap();
+        assert_eq!(read(&mut parent, A, 5), b"page0");
+        assert_eq!(read(&mut writer, B, 5), b"page0");
+        // 権限を変えても、まだ触っていないページはファイルから来る
+        parent.protect(A, 2 * PAGE_SIZE, MapFlags::USER_R).unwrap();
+        assert_eq!(read(&mut parent, A + PAGE_SIZE, 5), b"page1");
+        assert!(!parent.write_fault(A + PAGE_SIZE));
     }
 
     #[test]

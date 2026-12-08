@@ -177,6 +177,13 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// 中身を写して使うためのページ(MAP_PRIVATE のマップ、ELF のセグメント)。触ったページだけ
+    /// ここから取り、書いたら写す。共有のマップのページ(tmpfs)か、ページキャッシュ(ext2)。
+    /// ないファイルは、マップしたときに全部写す
+    fn private_pages(&self) -> Option<Arc<dyn crate::mm::shared::SharedPages>> {
+        self.shared_pages()
+    }
+
     /// 書き込めないファイルシステムのファイルか(open で書き込みを求められたら EROFS にする)
     fn is_read_only(&self) -> bool {
         false

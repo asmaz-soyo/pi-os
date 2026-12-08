@@ -135,6 +135,12 @@ impl Inner {
     /// 読む。まだディスクに書いていない新しい中身(進行中のトランザクション、コミットしたが
     /// チェックポイントしていないもの)があれば、そちらを優先する
     fn read_bytes(&self, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        self.read_bytes_with(offset, buf, false)
+    }
+
+    /// `read_bytes` と同じ。`direct` なら、セクタの境界に揃った所をブロックキャッシュを通さずに
+    /// 1 回の要求で読む(ページキャッシュに入れるファイルの中身)
+    fn read_bytes_with(&self, offset: u64, buf: &mut [u8], direct: bool) -> Result<(), Errno> {
         let tx = self.tx.lock();
         let running = self.running.lock();
         let js = self.journal_state.lock();
@@ -145,7 +151,7 @@ impl Inner {
             drop(js);
             drop(running);
             drop(tx);
-            return self.raw_read(offset, buf);
+            return self.raw_read_with(offset, buf, direct);
         }
         let bs = self.block_size;
         let mut done = 0;
@@ -159,7 +165,7 @@ impl Inner {
                 .or_else(|| committed.and_then(|c| c.get(&block)));
             match newer {
                 Some(data) => buf[done..done + n].copy_from_slice(&data[within..within + n]),
-                None => self.raw_read(pos, &mut buf[done..done + n])?,
+                None => self.raw_read_with(pos, &mut buf[done..done + n], direct)?,
             }
             done += n;
         }
@@ -242,6 +248,25 @@ impl Inner {
     }
 
     /// ディスクから直接読む
+    /// `raw_read` と同じ。`direct` なら、セクタの境界に揃った真ん中を `read_blocks` で 1 回で読む
+    fn raw_read_with(&self, offset: u64, buf: &mut [u8], direct: bool) -> Result<(), Errno> {
+        let sector = BLOCK_SIZE as u64;
+        let head = ((sector - offset % sector) % sector).min(buf.len() as u64) as usize;
+        let middle = (buf.len() - head) / BLOCK_SIZE * BLOCK_SIZE;
+        if !direct || middle < 2 * BLOCK_SIZE {
+            return self.raw_read(offset, buf);
+        }
+        self.raw_read(offset, &mut buf[..head])?;
+        self.disk
+            .lock()
+            .read_blocks(
+                (offset + head as u64) / sector,
+                &mut buf[head..head + middle],
+            )
+            .map_err(|_| Errno::EIO)?;
+        self.raw_read(offset + (head + middle) as u64, &mut buf[head + middle..])
+    }
+
     fn raw_read(&self, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
         let mut disk = self.disk.lock();
         let mut sector = [0u8; BLOCK_SIZE];
@@ -335,6 +360,44 @@ impl Inner {
                     block as u64 * self.block_size + within,
                     &mut buf[done..done + n],
                 )?,
+            }
+            done += n;
+        }
+        Ok(len)
+    }
+
+    /// `read_file` と同じ。ただし、ディスクの上で続いているブロックをまとめ、ブロックキャッシュを
+    /// 通さずに読む(ページキャッシュに入れる中身。何十 KB を 1 回の要求で読み、メタデータを
+    /// ブロックキャッシュから押し出さない)
+    fn read_file_direct(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        let len = (buf.len() as u64).min(inode.size.saturating_sub(offset)) as usize;
+        let bs = self.block_size;
+        let mut done = 0;
+        while done < len {
+            let pos = offset + done as u64;
+            let logical = pos / bs;
+            let first = self.block_of(inode, logical)? as u64;
+            let mut n = ((bs - pos % bs) as usize).min(len - done);
+            // 次の論理ブロックが、ディスクでもすぐ後ろ(穴なら穴)である間は続ける
+            let mut next = logical + 1;
+            while done + n < len {
+                let b = self.block_of(inode, next)? as u64;
+                let follows = if first == 0 {
+                    b == 0
+                } else {
+                    b == first + (next - logical)
+                };
+                if !follows {
+                    break;
+                }
+                n += (bs as usize).min(len - done - n);
+                next += 1;
+            }
+            match first {
+                0 => buf[done..done + n].fill(0),
+                block => {
+                    self.read_bytes_with(block * bs + pos % bs, &mut buf[done..done + n], true)?
+                }
             }
             done += n;
         }
@@ -1114,6 +1177,26 @@ struct Ext2File {
     ino: u32,
 }
 
+/// ファイルの中身のページ(ページキャッシュから)。MAP_PRIVATE のマップと ELF のセグメントが、
+/// 触ったページだけをここから取る
+struct CachedPages {
+    fs: Arc<Inner>,
+    ino: u32,
+    cache: &'static PageCache,
+}
+
+impl crate::mm::shared::SharedPages for CachedPages {
+    fn frame(&self, index: u64) -> Result<hal::addr::PhysAddr, Errno> {
+        // ページフォールトは飛び飛びに来るので、周りの 16 ページ(64KiB)をまとめて読む
+        self.cache
+            .frame_around(self.fs.file_key(self.ino), index, 16, |first, buf| {
+                let inode = self.fs.inode(self.ino)?;
+                let at = first * crate::fs::page_cache::PAGE as u64;
+                self.fs.read_file_direct(&inode, at, buf)
+            })
+    }
+}
+
 impl Inode {
     /// 短いシンボリックリンク:指す先が inode の中にあり、データブロックを持たない
     fn is_fast_link(&self) -> bool {
@@ -1124,6 +1207,18 @@ impl Inode {
 impl File for Ext2File {
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
+    }
+
+    fn private_pages(&self) -> Option<Arc<dyn crate::mm::shared::SharedPages>> {
+        let cache = self.fs.cache?;
+        let inode = self.fs.inode(self.ino).ok()?;
+        (kind_of(inode.mode) == FileKind::Regular).then(|| {
+            Arc::new(CachedPages {
+                fs: self.fs.clone(),
+                ino: self.ino,
+                cache,
+            }) as Arc<dyn crate::mm::shared::SharedPages>
+        })
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
@@ -1210,7 +1305,7 @@ impl File for Ext2File {
                     self.fs.file_key(self.ino),
                     offset,
                     &mut buf[..len],
-                    |at, page| self.fs.read_file(&inode, at, page).map(|_| ()),
+                    |at, page| self.fs.read_file_direct(&inode, at, page).map(|_| ()),
                 )?;
                 Ok(len)
             }
@@ -1989,10 +2084,8 @@ mod write_tests {
         use crate::fs::page_cache::PageCache;
         let reads = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let disk = shared(Box::new(CountingDisk(blank(), reads.clone())));
-        let cache: &'static PageCache = Box::leak(Box::new(PageCache::new(
-            crate::mm::user::tests::FakePhys::leak(),
-            64,
-        )));
+        let phys = crate::mm::user::tests::FakePhys::leak();
+        let cache: &'static PageCache = Box::leak(Box::new(PageCache::new(phys, 64)));
         let fs = Ext2::with_page_cache(disk.clone(), Some(cache)).unwrap();
         let data: Vec<u8> = (0..10000).map(|i| (i % 251) as u8).collect();
         fs.create("/f", 0o644).unwrap().write(0, &data).unwrap();
@@ -2007,6 +2100,18 @@ mod write_tests {
         let extra = reads.load(core::sync::atomic::Ordering::Relaxed) - before;
         assert!(extra < 10, "read {extra} sectors for cached data");
         assert_eq!(buf, data);
+        // マップ用のページは、同じキャッシュのフレーム(読み込み済みなので、ディスクに行かない)
+        let pages = f.private_pages().expect("cached pages");
+        let pa = pages.frame(1).unwrap();
+        // SAFETY: キャッシュのフレーム。参照を持っている間は捨てられない
+        let page =
+            unsafe { core::slice::from_raw_parts(hal::mmu::PhysMemory::frame_ptr(phys, pa), 4096) };
+        assert_eq!(page, &data[4096..8192]);
+        hal::mmu::PhysMemory::release_frame(phys, pa);
+        // inode は読むが、ファイルの中身(1 ページ = 8 セクタ)は読まない
+        let more = reads.load(core::sync::atomic::Ordering::Relaxed) - before - extra;
+        assert!(more < 8, "read {more} sectors to map a cached page");
+        drop(pages);
         // 書き込みは、キャッシュにも届く
         f.write(4095, b"XYZ").unwrap();
         assert_eq!(f.read(4094, &mut buf[..5]), Ok(5));

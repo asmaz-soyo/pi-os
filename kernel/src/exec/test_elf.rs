@@ -48,3 +48,31 @@ pub fn build_typed(
     }
     out
 }
+
+/// 本物の ELF のように、ファイル上の位置とアドレスをページの中で揃えて組み立てる
+/// (デマンドページングで、ファイルのページをそのままマップできる形)。入口は 0x40_1000
+pub fn build_paged(segs: &[(u32, u64, &[u8], u64)]) -> Vec<u8> {
+    let mut out = build_typed(
+        crate::exec::elf::EM_AARCH64,
+        2,
+        0x40_1000,
+        &segs
+            .iter()
+            .map(|&(flags, vaddr, data, memsz)| {
+                (crate::exec::elf::PT_LOAD, flags, vaddr, data, memsz)
+            })
+            .collect::<Vec<_>>(),
+    );
+    out.truncate(64 + 56 * segs.len());
+    for (i, (_, vaddr, data, _)) in segs.iter().enumerate() {
+        // 次のページから、vaddr と同じページの中の位置に置く
+        let offset = (out.len() as u64).next_multiple_of(0x1000) + vaddr % 0x1000;
+        out.resize(offset as usize, 0);
+        out.extend_from_slice(data);
+        let at = 64 + 56 * i + 8;
+        out[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+    // 終わりの後ろにも何かある(セクションの表など):bss に見えてはいけない
+    out.extend_from_slice(&[0xee; 64]);
+    out
+}
