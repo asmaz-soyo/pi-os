@@ -53,6 +53,8 @@ pub enum Errno {
     ENOTCONN = 107,
     ETIMEDOUT = 110,
     ECONNREFUSED = 111,
+    EALREADY = 114,
+    EINPROGRESS = 115,
 }
 
 impl Errno {
@@ -114,6 +116,8 @@ pub fn name(errno: i32) -> Option<&'static str> {
         107 => "ENOTCONN",
         110 => "ETIMEDOUT",
         111 => "ECONNREFUSED",
+        114 => "EALREADY",
+        115 => "EINPROGRESS",
         _ => return None,
     })
 }

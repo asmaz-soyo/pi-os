@@ -771,6 +771,8 @@ impl ProtocolFamily for Inet {
             (SOCK_STREAM, 0 | IPPROTO_TCP | IPPROTO_OWN_TCP) => Ok(Arc::new(InetSocket {
                 family: self.0,
                 state: SpinLock::new(State::Idle { local: None }),
+                error: SpinLock::new(None),
+                in_progress: core::sync::atomic::AtomicBool::new(false),
                 options: Options::default(),
                 own: protocol == IPPROTO_OWN_TCP || default_tcp() == "own",
             })),
@@ -794,6 +796,14 @@ enum State {
     Idle { local: Option<IpEndpoint> },
     /// 待ち受け中
     Listening { local: IpEndpoint, pending: Listen },
+    /// つなぎにいっている(ノンブロッキングの connect が EINPROGRESS を返したあと)。
+    /// `bound`:connect の前に bind していたアドレス(失敗したら Idle に戻す)
+    Connecting {
+        handle: T,
+        bound: Option<IpEndpoint>,
+        remote: IpEndpoint,
+        port: u16,
+    },
     /// つながった。`owns_port`:ポートをこのソケットが持っているか(accept したものは待ち受け側のもの)
     Connected {
         handle: T,
@@ -810,11 +820,17 @@ pub struct InetSocket {
     options: Options,
     /// 自作の TCP を使う
     own: bool,
+    /// たまっているエラー(ノンブロッキングの connect が失敗した理由。SO_ERROR で読むと消える)
+    error: SpinLock<Option<Errno>>,
+    /// ノンブロッキングの connect が EINPROGRESS を返した。つながったあと最初の connect は 0 を返す
+    /// (それより後は EISCONN。Linux と同じ)
+    in_progress: core::sync::atomic::AtomicBool,
 }
 
 impl InetSocket {
     /// つながったソケットの (handle, 読む側を閉じたか)
     fn connection(&self) -> Result<(T, bool), Errno> {
+        self.settle();
         match &*self.state.lock() {
             State::Connected {
                 handle, read_shut, ..
@@ -834,7 +850,77 @@ fn ready(net: &mut Net, pending: &[H]) -> Option<usize> {
     })
 }
 
+impl InetSocket {
+    /// つなぎにいっているなら、ハンドシェイクが終わったかを見て、状態を進める(待たない)
+    fn settle(&self) {
+        let handle = match &*self.state.lock() {
+            State::Connecting { handle, .. } => *handle,
+            _ => return,
+        };
+        if let Some(r) = with(|net| net.connected(handle)) {
+            self.finish(r);
+        }
+    }
+
+    /// ハンドシェイクの結果で、Connecting から進める。失敗なら後始末をして Idle に戻し、理由をためる
+    fn finish(&self, result: Result<Option<IpEndpoint>, Errno>) {
+        let mut state = self.state.lock();
+        let State::Connecting {
+            handle,
+            bound,
+            remote,
+            port,
+        } = *state
+        else {
+            return;
+        };
+        match result {
+            Ok(me) => {
+                *state = State::Connected {
+                    handle,
+                    local: me.unwrap_or(IpEndpoint::new(remote.addr, port)),
+                    peer: remote,
+                    owns_port: true,
+                    read_shut: false,
+                };
+            }
+            Err(e) => {
+                with(|net| {
+                    net.t_forget(handle);
+                    if bound.is_none() {
+                        net.ports.remove(&(Proto::Tcp, port));
+                    }
+                });
+                // bind していたなら、そのポートはまだこのソケットのもの
+                *state = State::Idle { local: bound };
+                *self.error.lock() = Some(e);
+            }
+        }
+    }
+
+    /// ハンドシェイクが終わるまで眠って待ち、結果を返す
+    fn wait_connected(&self) -> Result<(), Errno> {
+        let handle = match &*self.state.lock() {
+            State::Connecting { handle, .. } => *handle,
+            State::Connected { .. } => return Ok(()),
+            _ => return Err(self.error.lock().take().unwrap_or(Errno::ECONNREFUSED)),
+        };
+        // シグナルで起こされたら EINTR(つなぎにいくのは続ける。Linux と同じ)
+        let r = wait(false, |net| net.connected(handle).map(Ok))?;
+        self.finish(r);
+        match &*self.state.lock() {
+            State::Connected { .. } => Ok(()),
+            _ => Err(self.error.lock().take().unwrap_or(Errno::ECONNREFUSED)),
+        }
+    }
+}
+
 impl Socket for InetSocket {
+    fn take_error(&self) -> Option<Errno> {
+        self.settle();
+        self.error.lock().take()
+    }
+
     fn sock_type(&self) -> u32 {
         SOCK_STREAM
     }
@@ -878,7 +964,7 @@ impl Socket for InetSocket {
         let local = match &*state {
             State::Idle { local } => *local,
             State::Listening { .. } => return Ok(()),
-            State::Connected { .. } => return Err(Errno::EINVAL),
+            State::Connected { .. } | State::Connecting { .. } => return Err(Errno::EINVAL),
         };
         let n = backlog.clamp(1, BACKLOG_MAX);
         let (local, pending) = with(|net| {
@@ -943,18 +1029,37 @@ impl Socket for InetSocket {
                 }),
                 options: Options::default(),
                 own: self.own,
+                error: SpinLock::new(None),
+                in_progress: core::sync::atomic::AtomicBool::new(false),
             });
             Some(Ok((file, self.family.to_bytes(peer))))
         })
     }
 
-    fn connect(&self, _ns: &mut dyn Namespace, raw: &[u8], _nonblock: bool) -> Result<(), Errno> {
+    fn connect(&self, _ns: &mut dyn Namespace, raw: &[u8], nonblock: bool) -> Result<(), Errno> {
+        use core::sync::atomic::Ordering;
         let remote = self.family.parse(raw)?;
+        self.settle();
         let local = match &*self.state.lock() {
             State::Idle { local } => *local,
             State::Listening { .. } => return Err(Errno::EINVAL),
+            // ノンブロッキングでつなぎにいったものが、つながった:最初の 1 回だけ 0
+            State::Connected { .. } if self.in_progress.swap(false, Ordering::Relaxed) => {
+                return Ok(());
+            }
             State::Connected { .. } => return Err(Errno::EISCONN),
+            // まだつなぎにいっている:待たないなら EALREADY、待つなら終わるまで
+            State::Connecting { .. } if nonblock => return Err(Errno::EALREADY),
+            State::Connecting { .. } => None,
         };
+        if matches!(*self.state.lock(), State::Connecting { .. }) {
+            return self.wait_connected();
+        }
+        // 前のノンブロッキングの connect が失敗していたら、その理由を返す(Linux と同じ)
+        self.in_progress.store(false, Ordering::Relaxed);
+        if let Some(e) = self.error.lock().take() {
+            return Err(e);
+        }
         let (handle, port) = with(|net| {
             let iface = net.route(remote.addr)?;
             let port = match local {
@@ -989,31 +1094,18 @@ impl Socket for InetSocket {
             }
             Ok((T::Smol(handle), port))
         })?;
-        // 3 ウェイ・ハンドシェイクを待つ
-        let result = wait(false, |net| net.connected(handle));
-        match result {
-            Ok(me) => {
-                let me = me.unwrap_or(IpEndpoint::new(remote.addr, port));
-                *self.state.lock() = State::Connected {
-                    handle,
-                    local: me,
-                    peer: remote,
-                    owns_port: true,
-                    read_shut: false,
-                };
-                Ok(())
-            }
-            Err(e) => {
-                with(|net| {
-                    net.t_forget(handle);
-                    if local.is_none() {
-                        net.ports.remove(&(Proto::Tcp, port));
-                    }
-                });
-                // bind していたなら、そのポートはまだこのソケットのもの
-                Err(e)
-            }
+        *self.state.lock() = State::Connecting {
+            handle,
+            bound: local,
+            remote,
+            port,
+        };
+        // ノンブロッキングなら、3 ウェイ・ハンドシェイクを待たずに返る(終わると書けるようになる)
+        if nonblock {
+            self.in_progress.store(true, Ordering::Relaxed);
+            return Err(Errno::EINPROGRESS);
         }
+        self.wait_connected()
     }
 
     fn local_addr(&self) -> Vec<u8> {
@@ -1021,6 +1113,8 @@ impl Socket for InetSocket {
             State::Idle { local } => local.unwrap_or(unspecified()),
             State::Listening { local, .. } => *local,
             State::Connected { local, .. } => *local,
+            // まだつながっていない:ポートだけ(アドレスは経路で決まる)
+            State::Connecting { port, .. } => IpEndpoint::new(unspecified().addr, *port),
         })
     }
 
@@ -1093,6 +1187,10 @@ impl File for InetSocket {
     }
 
     fn poll_readable(&self) -> bool {
+        self.settle();
+        if self.error.lock().is_some() {
+            return true; // 失敗した connect(POLLERR の代わり)
+        }
         match &*self.state.lock() {
             State::Connected {
                 handle, read_shut, ..
@@ -1104,8 +1202,17 @@ impl File for InetSocket {
                 Listen::Smol(p) => ready(net, p).is_some(),
                 Listen::Own(l) => net.own.ready(*l),
             }),
-            State::Idle { .. } => false,
+            State::Idle { .. } | State::Connecting { .. } => false,
         }
+    }
+
+    /// つながった(か、つなぐのに失敗した)ら書ける。つなぎにいっている間は書けない
+    fn poll_writable(&self) -> bool {
+        self.settle();
+        if self.error.lock().is_some() {
+            return true;
+        }
+        !matches!(*self.state.lock(), State::Connecting { .. })
     }
 
     fn as_socket(&self) -> Option<&dyn Socket> {
@@ -1148,6 +1255,10 @@ impl Drop for InetSocket {
                 if owns_port {
                     net.ports.remove(&(Proto::Tcp, local.port));
                 }
+            }
+            State::Connecting { handle, port, .. } => {
+                net.t_release(handle);
+                net.ports.remove(&(Proto::Tcp, port));
             }
         }
         net.poll();

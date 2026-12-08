@@ -270,6 +270,75 @@ fn reading_without_data_does_not_wait_when_asked_not_to(proto: u64, base: u16) {
     assert_eq!(get(&mut p, buf, 2), b"hi");
 }
 
+/// ppoll で fd が書けるようになるまで待つ(1 秒まで)。revents を返す
+fn wait_writable(p: &mut Process, fd: u64) -> u16 {
+    const POLLOUT: u16 = 4;
+    let mut pfd = [0u8; 8];
+    pfd[..4].copy_from_slice(&(fd as i32).to_le_bytes());
+    pfd[4..6].copy_from_slice(&POLLOUT.to_le_bytes());
+    put(p, SCRATCH + 0x700, &pfd);
+    let mut ts = [0u8; 16];
+    ts[..8].copy_from_slice(&1u64.to_le_bytes());
+    put(p, SCRATCH + 0x720, &ts);
+    assert_eq!(
+        call(p, nr::PPOLL, [SCRATCH + 0x700, 1, SCRATCH + 0x720, 0, 8, 0]),
+        1
+    );
+    u16::from_le_bytes(get(p, SCRATCH + 0x706, 2).try_into().unwrap())
+}
+
+/// getsockopt(SO_ERROR):たまっていたエラー(読むと消える)
+fn so_error(p: &mut Process, fd: u64) -> i32 {
+    const SOL_SOCKET: u64 = 1;
+    const SO_ERROR: u64 = 4;
+    put(p, SCRATCH + 0x740, &4u32.to_le_bytes());
+    assert_eq!(
+        call(
+            p,
+            nr::GETSOCKOPT,
+            [
+                fd,
+                SOL_SOCKET,
+                SO_ERROR,
+                SCRATCH + 0x744,
+                SCRATCH + 0x740,
+                0
+            ]
+        ),
+        0
+    );
+    i32::from_le_bytes(get(p, SCRATCH + 0x744, 4).try_into().unwrap())
+}
+
+fn a_nonblocking_connect_returns_einprogress_and_finishes_later(proto: u64, base: u16) {
+    let (mut p, _) = process();
+    let s = server(&mut p, base + 22, proto);
+    let c = socket(&mut p, SOCK_STREAM | SOCK_NONBLOCK, proto);
+    // 待たずに返り、つながると書けるようになる
+    assert_eq!(connect(&mut p, c, LO, base + 22), err(Errno::EINPROGRESS));
+    assert_ne!(wait_writable(&mut p, c) & 4, 0, "POLLOUT");
+    assert_eq!(so_error(&mut p, c), 0);
+    // つながったあと最初の connect は 0、その次からは EISCONN(Linux と同じ)
+    assert_eq!(connect(&mut p, c, LO, base + 22), 0);
+    assert_eq!(connect(&mut p, c, LO, base + 22), err(Errno::EISCONN));
+    let a = call(&mut p, nr::ACCEPT, [s, 0, 0, 0, 0, 0]);
+    assert!((a as i64) >= 0);
+    assert_eq!(send(&mut p, c, b"late"), 4);
+    assert_eq!(recv(&mut p, a), b"late");
+    assert_eq!(name(&mut p, nr::GETPEERNAME, c), (LO, base + 22));
+}
+
+fn a_refused_nonblocking_connect_reports_the_error_once(proto: u64, base: u16) {
+    let (mut p, _) = process();
+    let c = socket(&mut p, SOCK_STREAM | SOCK_NONBLOCK, proto);
+    assert_eq!(connect(&mut p, c, LO, base + 24), err(Errno::EINPROGRESS));
+    // 失敗も「書ける」(書くと分かる)。理由は SO_ERROR で 1 回だけ読める
+    wait_writable(&mut p, c);
+    assert_eq!(so_error(&mut p, c), Errno::ECONNREFUSED as i32);
+    assert_eq!(so_error(&mut p, c), 0);
+    assert_eq!(send(&mut p, c, b"x"), err(Errno::EPIPE));
+}
+
 /// 同じテストを、両方の実装で 1 つずつの #[test] にする
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
@@ -291,6 +360,8 @@ both!(
     large_writes_arrive_whole,
     an_accepted_connection_outlives_its_listener,
     reading_without_data_does_not_wait_when_asked_not_to,
+    a_nonblocking_connect_returns_einprogress_and_finishes_later,
+    a_refused_nonblocking_connect_reports_the_error_once,
 );
 
 #[test]

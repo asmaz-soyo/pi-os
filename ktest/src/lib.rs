@@ -324,6 +324,14 @@ macro_rules! common_tests {
         }
 
         #[test_case]
+        fn a_nonblocking_connect_finishes_in_the_background_on_both_tcps() {
+            let script = b"/bin/nbconnect || exit 1; echo own > /proc/sys/net/pios/tcp;
+                /bin/nbconnect; r=$?; echo smoltcp > /proc/sys/net/pios/tcp; exit $r";
+            let argv: [&[u8]; 4] = [b"busybox", b"sh", b"-c", script];
+            assert_eq!(boot::run_program("/bin/busybox", &argv), Ok(0));
+        }
+
+        #[test_case]
         fn msg_peek_works_on_both_tcps_udp_and_unix_sockets() {
             assert_eq!(boot::run_program("/bin/peek", &[b"peek"]), Ok(0));
             // 自作の TCP でも(切り替えて同じプログラムを動かし、戻す)
@@ -676,12 +684,14 @@ macro_rules! common_tests {
             }
             // 作ってから表に入れるまでのあいだに動き出さないように、止めたまま作る
             // (プリエンプションがあるので「譲るまで動かない」とは言えない)
-            let before = kernel::sched::task_count();
             let tid = kernel::sched::spawn_paused(task, 0).unwrap();
             kernel::sched::sleep_until(kernel::time::now_ns() + 20_000_000);
             assert!(!RAN.load(Ordering::SeqCst));
             kernel::sched::wake(tid);
-            while kernel::sched::task_count() > before {
+            // 動いた印が立つまで待つ(タスクの数で待つと、前のテストのプロセスが終わって数が
+            // 減ったときに、動く前に抜けてしまう)
+            let deadline = kernel::time::now_ns() + 1_000_000_000;
+            while !RAN.load(Ordering::SeqCst) && kernel::time::now_ns() < deadline {
                 kernel::sched::yield_now();
             }
             assert!(RAN.load(Ordering::SeqCst));

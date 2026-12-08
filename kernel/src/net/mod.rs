@@ -95,6 +95,11 @@ pub trait Socket: File {
     fn peer_addr(&self) -> Result<Vec<u8>, Errno>;
     /// 読む側・書く側を閉じる(shutdown)
     fn shutdown(&self, how: Shutdown) -> Result<(), Errno>;
+    /// たまっているエラーを取り出す(getsockopt の SO_ERROR。読むと消える)。
+    /// ノンブロッキングの connect の結果はここで分かる
+    fn take_error(&self) -> Option<Errno> {
+        None
+    }
 }
 
 /// shutdown の `how`
@@ -154,7 +159,7 @@ impl Options {
     pub fn get(&self, sock: &dyn Socket, level: u32, name: u32) -> Result<i32, Errno> {
         match (level, name) {
             (SOL_SOCKET, SO_TYPE) => Ok(sock.sock_type() as i32),
-            (SOL_SOCKET, SO_ERROR) => Ok(0),
+            (SOL_SOCKET, SO_ERROR) => Ok(sock.take_error().map_or(0, |e| e as i32)),
             key if KNOWN_OPTIONS.contains(&key) => Ok(*self.0.lock().get(&key).unwrap_or(&0)),
             _ => Err(Errno::ENOPROTOOPT),
         }
