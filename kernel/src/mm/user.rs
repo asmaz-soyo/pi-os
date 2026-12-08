@@ -76,6 +76,32 @@ impl UserMemory {
         self.inner.lock().brk = brk;
     }
 
+    /// brk:ヒープの終わりを `addr` に動かし、新しい終わりを返す。`start` より下か `limit` 以上、
+    /// 伸ばす先がほかのマップとぶつかる、メモリが足りない、のどれかなら動かさず、今の終わりを返す。
+    /// 今の終わりを読む・ページをマップ(か外す)・終わりを書く、を 1 回のロックの中で済ませる
+    /// (ほかのコアのスレッドが同時に動かしても、ページと終わりが食い違わない)
+    pub fn move_brk(&mut self, start: u64, limit: u64, addr: u64) -> u64 {
+        let up = |v: u64| (v + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut s = self.inner.lock();
+        let brk = s.brk;
+        if addr < start || addr >= limit {
+            return brk;
+        }
+        let (old_end, new_end) = (VirtAddr(up(brk)), VirtAddr(up(addr)));
+        if new_end > old_end {
+            if !s.is_free(old_end, new_end)
+                || s.map_zeroed(old_end, new_end - old_end, MapFlags::USER_RW)
+                    .is_err()
+            {
+                return brk;
+            }
+        } else if new_end < old_end {
+            s.unmap(new_end, old_end - new_end);
+        }
+        s.brk = addr;
+        addr
+    }
+
     pub fn mmap_next(&self) -> u64 {
         self.inner.lock().mmap_next
     }
@@ -973,6 +999,37 @@ pub(crate) mod tests {
     pub fn memory() -> (UserMemory, &'static FakePhys) {
         let phys = FakePhys::leak();
         (UserMemory::new(Box::new(FakeSpace::default()), phys), phys)
+    }
+
+    #[test]
+    fn threads_moving_the_break_at_once_keep_the_heap_and_the_pages_in_step() {
+        // ほかのコアのスレッドが同時に brk を動かしても、マップされたページは
+        // いつも [始まり, 今の終わり) とちょうど同じ(読む・マップする・書くを 1 回のロックで)
+        const START: u64 = 0x50_0000;
+        let (mut a, _) = memory();
+        a.set_brk(START);
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let mut m = a.share();
+                std::thread::spawn(move || {
+                    for i in 0..300u64 {
+                        let pages = (i * 7 + t * 3) % 9;
+                        m.move_brk(START, 0x1000_0000, START + pages * PAGE_SIZE + 1);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let end = (a.brk() + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        for page in (START..START + 16 * PAGE_SIZE).step_by(PAGE_SIZE as usize) {
+            assert_eq!(
+                a.is_mapped(VirtAddr(page)),
+                page < end,
+                "page {page:#x}, end {end:#x}"
+            );
+        }
     }
 
     #[test]

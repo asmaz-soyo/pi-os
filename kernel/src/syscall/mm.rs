@@ -32,24 +32,8 @@ fn flags_of(prot: u64) -> Option<MapFlags> {
 
 /// brk(addr)。ヒープの終わりを `addr` にする。失敗しても(Linux と同じく)今の値を返す。
 pub fn brk(p: &mut Process, addr: u64) -> u64 {
-    let start = p.entry.brk;
-    let brk = p.mem.brk();
-    if addr < start || addr >= MMAP_BASE {
-        return brk;
-    }
-    let (old_end, new_end) = (page_up(brk), page_up(addr));
-    if new_end > old_end {
-        if p.mem
-            .map_zeroed(VirtAddr(old_end), new_end - old_end, MapFlags::USER_RW)
-            .is_err()
-        {
-            return brk;
-        }
-    } else if new_end < old_end {
-        p.mem.unmap(VirtAddr(new_end), old_end - new_end);
-    }
-    p.mem.set_brk(addr);
-    addr
+    // 読む・マップする・書くは、UserMemory が 1 回のロックの中でする(スレッドで共有するので)
+    p.mem.move_brk(p.entry.brk, MMAP_BASE, addr)
 }
 
 /// mmap(addr, len, prot, flags, fd, offset)

@@ -14,6 +14,35 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const NO_FD: u64 = -1i64 as u64;
 
 #[test]
+fn brk_does_not_grow_over_another_mapping() {
+    let (mut p, _) = process();
+    let start = call(&mut p, nr::BRK, [0; 6]);
+    // ヒープのすぐ上(2 ページ目)に別のマップがある
+    p.mem
+        .map_zeroed(VirtAddr(start + 0x1000), 0x1000, MapFlags::USER_RW)
+        .unwrap();
+    p.mem
+        .copy_to_user(VirtAddr(start + 0x1000), b"mine")
+        .unwrap();
+    assert_eq!(
+        call(&mut p, nr::BRK, [start + 0x800, 0, 0, 0, 0, 0]),
+        start + 0x800
+    );
+    assert_eq!(
+        call(&mut p, nr::BRK, [start + 0x3000, 0, 0, 0, 0, 0]),
+        start + 0x800,
+        "the old break: the range is taken"
+    );
+    // 縮めても、上のマップは外さない
+    assert_eq!(call(&mut p, nr::BRK, [start, 0, 0, 0, 0, 0]), start);
+    let mut b = [0u8; 4];
+    p.mem
+        .copy_from_user(VirtAddr(start + 0x1000), &mut b)
+        .unwrap();
+    assert_eq!(&b, b"mine");
+}
+
+#[test]
 fn brk_grows_and_shrinks_the_heap() {
     let (mut p, _) = process();
     let start = call(&mut p, nr::BRK, [0; 6]);
