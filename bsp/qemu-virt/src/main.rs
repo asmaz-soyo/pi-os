@@ -227,8 +227,12 @@ JS
         // Node.js はビルドに数時間かかるので、置いてあるとき(target/node/node)だけディスクに入る。
         // なければ何もしない(CI)。npm は TMPDIR にコンパイルのキャッシュを置くので、HOME と同じ所にして、
         // 終わったらまとめて消す(/tmp はメモリの上)
+        // ICU(Intl):数の区切り、日付の書き方、並べる順がその言語の決まりになる(exit 7〜9)
         let script = b"test -x /usr/bin/node || exit 0
             test \"$(node -e 'console.log(require(\"crypto\").createHash(\"sha256\").update(\"pi\").digest(\"hex\").slice(0, 8))')\" = 85b42e17 || exit 3
+            test \"$(node -p 'new Intl.NumberFormat(\"de-DE\").format(1234567.891)')\" = 1.234.567,891 || exit 7
+            test \"$(node -p 'new Date(0).toLocaleDateString(\"ja-JP\", {timeZone: \"UTC\"})')\" = 1970/1/1 || exit 8
+            test \"$(node -p 'new Intl.Collator(\"de\").compare(\"\\u00e4\", \"z\")')\" = -1 || exit 9
             export HOME=/tmp/npm-home TMPDIR=/tmp/npm-home; mkdir -p $HOME/app; cd $HOME/app
             npm --version | grep -q '^11\\.' || exit 4
             npm init -y > /dev/null || exit 5

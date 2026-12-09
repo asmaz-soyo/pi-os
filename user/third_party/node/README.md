@@ -12,10 +12,13 @@
 CC / CXX / AR           = zig cc / zig c++ / zig ar(-target aarch64-linux-musl)
 CC_host / CXX_host      = gcc / g++(V8 の mksnapshot や torque など、ビルドの途中でホストで動かす道具)
 ./configure --dest-cpu=arm64 --dest-os=linux --cross-compiling --fully-static \
-            --without-intl --without-node-snapshot --without-node-code-cache --without-inspector
+            --with-intl=full-icu --without-node-snapshot --without-node-code-cache --without-inspector
 ```
 
 - `--without-node-snapshot` / `--without-node-code-cache`:起動のスナップショットは、できた node を動かして作る。
   クロスビルドではホストで動かせないので、作らない(起動が少し遅くなるだけ)
-- `--without-intl`:ICU(国際化)を外して、ビルドの時間と大きさを減らす(最初の版)
+- `--with-intl=full-icu`:ICU(国際化。`Intl`、`toLocaleString`)を全部の言語のデータつきで入れる(p3-46)。
+  最初の版は `--without-intl` だった(`INTL=none` で作れる)
+- 手順は `user/third_party/node/build.sh` にまとめた(取ってくる、sha256、zig の包み、crates.gyp の直し、
+  configure、make、strip)。8 コアの PC で 2 並列だと 8 時間ほど。6 並列はメモリ 8GB では足りない
 - `--without-inspector`:デバッガのつなぎ口を外す

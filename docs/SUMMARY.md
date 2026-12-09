@@ -211,6 +211,7 @@
 - [フェーズ3-43 ELF のデマンドページング](notes/p3-43-elf-demand-paging.md)
 - [フェーズ3-44 学習ノートを本にする(mdBook)](notes/p3-44-mdbook.md)
 - [フェーズ3-45 ptrace(ほかのプロセスを止めて覗く)](notes/p3-45-ptrace.md)
+- [フェーズ3-46 Node.js に ICU を入れる(Intl)](notes/p3-46-node-icu.md)
 
 # 設計判断(ADR)
 
