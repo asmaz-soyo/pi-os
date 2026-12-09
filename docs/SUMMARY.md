@@ -4,6 +4,7 @@
 [コンセプトと目標](concept.md)
 - [アーキテクチャ](architecture.md)
 - [自作OS 計画書](plan.md)
+- [実機検証の計画(フェーズ3 の 3〜8)](plan-hardware.md)
 
 # フェーズ1:qjs hello.js まで
 

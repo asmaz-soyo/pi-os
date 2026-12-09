@@ -385,8 +385,11 @@ pub fn book_summary(pages: &[(String, String)]) -> String {
     };
     let mut md = format!("{HEADER}# Summary\n\n");
     md.push_str(&format!("{}\n", link("concept.md")));
-    for p in ["architecture.md", "plan.md"] {
-        md.push_str(&format!("- {}\n", link(p)));
+    // 全体の説明(あるものだけ。実機検証の計画は計画書の続き)
+    for p in ["architecture.md", "plan.md", "plan-hardware.md"] {
+        if pages.iter().any(|(path, _)| path == p) {
+            md.push_str(&format!("- {}\n", link(p)));
+        }
     }
 
     md.push_str("\n# フェーズ1:qjs hello.js まで\n\n");

@@ -539,6 +539,7 @@ fn the_book_summary_orders_the_notes_like_a_textbook() {
         page("concept.md", "コンセプト"),
         page("architecture.md", "構成"),
         page("plan.md", "計画"),
+        page("plan-hardware.md", "実機"),
         page("adr/0002-b.md", "ADR-0002: B"),
         page("adr/0001-a.md", "ADR-0001: A"),
         page("adr/template.md", "ADR-XXXX"),
@@ -553,6 +554,7 @@ fn the_book_summary_orders_the_notes_like_a_textbook() {
 [コンセプト](concept.md)
 - [構成](architecture.md)
 - [計画](plan.md)
+- [実機](plan-hardware.md)
 
 # フェーズ1:qjs hello.js まで
 
