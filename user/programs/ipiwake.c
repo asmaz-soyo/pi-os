@@ -67,5 +67,8 @@ int main(void) {
         if (d > max) max = d;
     }
     printf("wake on another core: avg %.0f us, max %.0f us\n", sum / ROUNDS * 1e6, max * 1e6);
-    return max < 0.004 ? 0 : 1;
+    // tick(10ms)を待つと、遅れは平均 5ms、最大 10ms になる。コア間割り込みで起こせていれば
+    // 平均はずっと短い。最大は QEMU のスレッドがホストで待たされると延びるので、1 tick 未満だけを見る
+    // (前は「最大 4ms 未満」で、ホストが忙しいと落ちた)
+    return sum / ROUNDS < 0.0025 && max < 0.010 ? 0 : 1;
 }

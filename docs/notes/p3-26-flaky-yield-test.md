@@ -21,3 +21,10 @@
 - 1 回の起動の中で ext2read を 60 回続けて動かしても、再現しない
 
 errno が分からないので、ext2read が失敗したときに、どこで何のエラーだったかを出すようにした(`ext2read: mkdir /newdir: ...`)。次に起きたら、それを手がかりに調べる。
+
+## 追記:ipiwake(コア間割り込みの遅れ)の条件
+
+`a_task_woken_for_another_core_runs_there_without_waiting_for_a_tick` は「最大 4ms 未満」で
+判定していて、push の前の CI(ホストが忙しい)で 4.77ms になって落ちた(平均は 0.82ms)。
+tick(10ms)を待つと遅れは平均 5ms・最大 10ms になるので、「平均 2.5ms 未満、最大 1 tick 未満」に
+直した。コア間割り込みが働いていなければ平均で落ちるので、確かめたいことは変わらない。
