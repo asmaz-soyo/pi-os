@@ -37,8 +37,16 @@ fn preempt_add(delta: isize) {
 
 /// 今持っているロックの数(0 なら、割り込みで切り替えてよい)
 pub fn preempt_count() -> usize {
+    // 0 のときは切り替わりうる。「コアの番号を読んだあと、数を読む前」にほかのコアへ移されると、
+    // もとのコア(そこで今動いているタスクがロックを持っているかもしれない)の数を読んでしまう。
+    // 4 コアで負荷が高いと、ロックを持っていないのに「持ったまま切り替えた」と誤って止まった
     #[cfg(not(test))]
-    return PREEMPT.get();
+    return {
+        let flags = irq_save();
+        let n = PREEMPT.get();
+        irq_restore(flags);
+        n
+    };
     #[cfg(test)]
     return PREEMPT.with(|c| c.get());
 }

@@ -212,6 +212,7 @@
 - [フェーズ3-44 学習ノートを本にする(mdBook)](notes/p3-44-mdbook.md)
 - [フェーズ3-45 ptrace(ほかのプロセスを止めて覗く)](notes/p3-45-ptrace.md)
 - [フェーズ3-46 Node.js に ICU を入れる(Intl)](notes/p3-46-node-icu.md)
+- [フェーズ3-47 「ロックを持ったまま切り替えた」の誤報](notes/p3-47-preempt-count-read.md)
 
 # 設計判断(ADR)
 
