@@ -16,12 +16,15 @@ concurrency:
 jobs:
   ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
+      # gdb-multiarch: スナップショットの後の GDB の検査(boot.gdb / syscall.gdb)で使う
+      # qemu-user-binfmt: 互換テストの vfork が /proc/self/exe を exec する。--no-install-recommends では入らず、
+      # 入っていないと Linux 側の posix_spawn が 8(ENOEXEC)を返して、比較が食い違う
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-user cmake
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-user qemu-user-binfmt gdb-multiarch cmake
 
       # ユーザープログラム(musl の静的リンク)は zig cc でビルドする
       - uses: mlugg/setup-zig@v2

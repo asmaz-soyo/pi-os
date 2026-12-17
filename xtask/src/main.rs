@@ -287,6 +287,10 @@ fn disk_get(disk: &str, from: &str, to: &str) -> Result<(), String> {
 /// (init を互換テスト用のスクリプトに差し替えたディスクで)まとめて動かして、出力と終了コードを比べる
 fn compat(cases: &[(String, Vec<String>)], cmd: &Cmd) -> Result<(), String> {
     let bin = initramfs_tar()?.parent().unwrap().to_path_buf();
+    Command::new("qemu-aarch64")
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("qemu-aarch64 (qemu-user) is needed: {e}"))?;
     let mut linux = Vec::new();
     for (prog, args) in cases {
         let path = match prog.as_str() {
@@ -298,12 +302,24 @@ fn compat(cases: &[(String, Vec<String>)], cmd: &Cmd) -> Result<(), String> {
                 .join(prog),
             _ => bin.join(prog),
         };
-        let out = Command::new("qemu-aarch64")
+        // timeout の下で動かす。timeout は新しいプロセスグループを作るので、親(xtask)が同じセッションの
+        // 別のグループにいて、孤立したプロセスグループにならない。CI のステップのように xtask のグループが
+        // 孤立していると、Linux は SIGTSTP で止めずに捨てるので、jobstop の子が止まらず、親の
+        // waitpid(WUNTRACED) がいつまでも返らなかった(ジョブ全体が 30 分の上限で打ち切られた)。
+        // あわせてケースごとに 30 秒で区切る(グループごと終わらせるので、残った子が標準出力をつかんだままにならない)
+        let out = Command::new("timeout")
+            .args(["--kill-after=5", "30", "qemu-aarch64"])
             .arg(&path)
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()
-            .map_err(|e| format!("qemu-aarch64 (qemu-user) is needed: {e}"))?;
+            .map_err(|e| format!("timeout (coreutils) is needed: {e}"))?;
+        if out.status.code() == Some(124) {
+            println!(
+                "note {prog} {}: Linux (qemu-aarch64) did not finish in 30s",
+                args.join(" ")
+            );
+        }
         linux.push((
             String::from_utf8_lossy(&out.stdout).into_owned(),
             out.status.code(),
